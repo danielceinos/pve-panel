@@ -45,7 +45,7 @@ export function listTokens(userId) {
   `).all(userId);
 }
 
-export function createToken(userId, name, { scope = 'read', expiresInDays } = {}) {
+export function createToken(userId, name, { scope = 'read', expiresInDays, securityVersion, sessionId } = {}) {
   const clean = String(name ?? '').trim().slice(0, 60);
   if (!clean) throw new McpTokenError(400, 'Give the token a name');
   const cleanScope = scope === 'write' ? 'write' : scope === 'read' || scope === undefined ? 'read' : null;
@@ -61,21 +61,24 @@ export function createToken(userId, name, { scope = 'read', expiresInDays } = {}
   }
 
   pruneExpiredTokens();
-  const count = db.prepare('SELECT COUNT(*) AS n FROM mcp_tokens WHERE user_id = ?').get(userId).n;
-  if (count >= MAX_TOKENS) {
-    throw new McpTokenError(409, `You already have ${MAX_TOKENS} tokens. Remove one before creating another.`);
-  }
   const token = `${TOKEN_PREFIX}${crypto.randomBytes(32).toString('base64url')}`;
   const prefix = token.slice(0, 12);
-  const { lastInsertRowid } = db.prepare(
-    `INSERT INTO mcp_tokens (user_id, name, token_hash, token_prefix, scope, expires_at)
-     VALUES (?, ?, ?, ?, ?, datetime('now', ?))`,
-  ).run(userId, clean, hash(token), prefix, cleanScope, `+${days} days`);
   const row = db.prepare(
-    'SELECT created_at AS createdAt, expires_at AS expiresAt FROM mcp_tokens WHERE id = ?',
-  ).get(lastInsertRowid);
+    `INSERT INTO mcp_tokens (user_id, name, token_hash, token_prefix, scope, expires_at)
+     SELECT u.id, ?, ?, ?, ?, datetime('now', ?) FROM users u JOIN sessions s ON s.user_id = u.id
+     WHERE u.id = ? AND u.deleting = 0 AND u.security_version = ?
+       AND s.id = ? AND s.scope = 'customer' AND s.expires_at > unixepoch()
+       AND s.security_version = u.security_version
+       AND (SELECT count(*) FROM mcp_tokens WHERE user_id = u.id) < ?
+     RETURNING id, created_at AS createdAt, expires_at AS expiresAt`,
+  ).get(clean, hash(token), prefix, cleanScope, `+${days} days`, userId, securityVersion, sessionId, MAX_TOKENS);
+  if (!row) {
+    const count = db.prepare('SELECT count(*) AS n FROM mcp_tokens WHERE user_id = ?').get(userId).n;
+    if (count >= MAX_TOKENS) throw new McpTokenError(409, `You already have ${MAX_TOKENS} tokens. Remove one before creating another.`);
+    throw new McpTokenError(403, 'Account security changed. Sign in again.');
+  }
   return {
-    id: Number(lastInsertRowid),
+    id: row.id,
     name: clean,
     prefix,
     token,

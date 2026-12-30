@@ -15,6 +15,7 @@ import { startMockPve } from './mock-pve.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 export const ADMIN = { email: 'admin@example.com', password: 'correct-horse-battery' };
+export const TEST_JWT_SECRET = 'a4040ad86c66f2bd4a6bb148f7782dbb8688f61020eab7a81eb0d71d85093342146f127f1ec4935f510356feba542f93';
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export function freePort() {
@@ -120,7 +121,7 @@ export async function startStack({ env = {}, mail = false } = {}) {
     DOTENV_CONFIG_PATH: path.join(dir, 'no-such.env'),   // never read a developer's .env
     NODE_ENV: 'test',
     PVE_ALLOW_INSECURE: 'true', // the simulated Proxmox speaks plain http
-    JWT_SECRET: 'a4040ad86c66f2bd4a6bb148f7782dbb8688f61020eab7a81eb0d71d85093342146f127f1ec4935f510356feba542f93',
+    JWT_SECRET: TEST_JWT_SECRET,
     COOKIE_SECURE: 'false',
     DB_PATH: path.join(dir, 'panel.db'),
     PVE_URL: mock.url,

@@ -118,10 +118,12 @@ export function twoFactorState(userId) {
 }
 
 /** Starts enrolment: a fresh secret (kept as "pending" until confirmed) + QR code. */
-export async function beginSetup(userId) {
+export async function beginSetup(userId, expectedVersion = null) {
   const u = getUser(userId);
   const secret = crypto.randomBytes(20);
-  db.prepare('UPDATE users SET totp_pending = ? WHERE id = ?').run(encrypt(secret), userId);
+  const updated = db.prepare('UPDATE users SET totp_pending = ? WHERE id = ? AND (? IS NULL OR security_version = ?)')
+    .run(encrypt(secret), userId, expectedVersion, expectedVersion);
+  if (!updated.changes) throw Object.assign(new Error('Sign in to continue'), { statusCode: 401 });
   const key = base32Encode(secret);
   const issuer = config.brand.name;
   const label = encodeURIComponent(`${issuer}:${u.email}`);
@@ -133,16 +135,19 @@ export async function beginSetup(userId) {
 }
 
 /** Confirms enrolment with a first code; returns the recovery codes (shown once). */
-export function activate(userId, code) {
+export function activate(userId, code, expectedVersion = null) {
   const u = getUser(userId);
   if (!u?.totp_pending) return null;
   const secret = decrypt(u.totp_pending);
   const step = checkCode(secret, code);
   if (step === null) return null;
   const codes = newRecoveryCodes();
-  db.prepare(`
-    UPDATE users SET totp_secret = ?, totp_pending = NULL, totp_enabled = 1, totp_last_step = ?, recovery_codes = ?
-    WHERE id = ?`).run(u.totp_pending, step, JSON.stringify(codes.map(hashCode)), userId);
+  const updated = db.prepare(`
+    UPDATE users SET totp_secret = ?, totp_pending = NULL, totp_enabled = 1, totp_last_step = ?, recovery_codes = ?,
+                     security_version = security_version + 1
+    WHERE id = ? AND totp_pending = ? AND (? IS NULL OR security_version = ?)`).run(
+    u.totp_pending, step, JSON.stringify(codes.map(hashCode)), userId, u.totp_pending, expectedVersion, expectedVersion);
+  if (!updated.changes) return null;
   return codes;
 }
 
@@ -169,15 +174,20 @@ export function verify(userId, input) {
   return 'recovery';
 }
 
-export function newRecoveryCodesFor(userId) {
+export function newRecoveryCodesFor(userId, expectedVersion = null) {
   const codes = newRecoveryCodes();
-  db.prepare('UPDATE users SET recovery_codes = ? WHERE id = ?').run(JSON.stringify(codes.map(hashCode)), userId);
+  const updated = db.prepare(`UPDATE users SET recovery_codes = ?, security_version = security_version + 1
+    WHERE id = ? AND (? IS NULL OR security_version = ?)`)
+    .run(JSON.stringify(codes.map(hashCode)), userId, expectedVersion, expectedVersion);
+  if (!updated.changes) return null;
   return codes;
 }
 
 /** Turns 2FA off (secret, pending secret and recovery codes removed). */
-export function reset(userId) {
-  db.prepare(`
-    UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_enabled = 0, totp_last_step = NULL, recovery_codes = NULL
-    WHERE id = ?`).run(userId);
+export function reset(userId, expectedVersion = null) {
+  const updated = db.prepare(`
+    UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_enabled = 0, totp_last_step = NULL, recovery_codes = NULL,
+                     security_version = security_version + 1
+    WHERE id = ? AND (? IS NULL OR security_version = ?)`).run(userId, expectedVersion, expectedVersion);
+  return !!updated.changes;
 }

@@ -4,7 +4,6 @@
 // Usage: npm run user:reset-2fa -- <email>
 import { db } from '../src/db.js';
 import { reset } from '../src/totp.js';
-import { revokeAllTokens } from '../src/mcpTokens.js';
 
 const email = process.argv[2];
 if (!email) {
@@ -19,9 +18,6 @@ if (!user) {
 db.exec('BEGIN IMMEDIATE');
 try {
   reset(user.id);
-  const revoked = revokeAllTokens(user.id);
-  if (revoked.length) db.prepare("INSERT INTO audit_log (user_id, action, detail, ip) VALUES (?, 'mcp_tokens_revoked', ?, 'cli')")
-    .run(user.id, JSON.stringify({ reason: 'twofa_reset', count: revoked.length }));
   db.prepare("INSERT INTO audit_log (user_id, action, detail, ip) VALUES (?, 'cli_twofa_reset', ?, 'cli')")
     .run(user.id, JSON.stringify({ email }));
   db.exec('COMMIT');

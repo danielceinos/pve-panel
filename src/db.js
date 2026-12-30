@@ -322,6 +322,50 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS passkeys_user ON passkeys(user_id);
 `);
 
+// Server-side sessions. A signed-in token carries a session id and the
+// account's security version; the row must exist and match, so logout and
+// credential changes (password, 2FA, role, SSO/passkey changes) take effect
+// immediately. Tokens issued before this table have no metadata and are
+// refused (fail closed).
+addColumn('users', 'security_version', 'INTEGER NOT NULL DEFAULT 1');
+db.exec(`
+  CREATE TABLE IF NOT EXISTS sessions (
+    id               TEXT PRIMARY KEY,
+    user_id          INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    scope            TEXT NOT NULL,                 -- customer | admin
+    security_version INTEGER NOT NULL,
+    expires_at       INTEGER NOT NULL,              -- Unix seconds
+    created_at       TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+
+  -- Anonymous sign-in challenges do not identify their account at issuance.
+  -- Invalidate them on any account security change, including account creation.
+  CREATE TABLE IF NOT EXISTS auth_epoch (id INTEGER PRIMARY KEY CHECK (id = 1), value INTEGER NOT NULL);
+  INSERT OR IGNORE INTO auth_epoch (id, value) VALUES (1, 0);
+  CREATE TABLE IF NOT EXISTS auth_transactions (
+    id TEXT PRIMARY KEY, scope TEXT NOT NULL, expires_at INTEGER NOT NULL
+  );
+  CREATE TRIGGER IF NOT EXISTS auth_epoch_user_insert AFTER INSERT ON users BEGIN
+    UPDATE auth_epoch SET value = value + 1 WHERE id = 1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS auth_epoch_user_delete AFTER DELETE ON users BEGIN
+    UPDATE auth_epoch SET value = value + 1 WHERE id = 1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS auth_security_changed AFTER UPDATE OF security_version ON users
+  WHEN NEW.security_version != OLD.security_version BEGIN
+    UPDATE auth_epoch SET value = value + 1 WHERE id = 1;
+    DELETE FROM sessions WHERE user_id = NEW.id;
+    UPDATE users SET totp_pending = NULL, invite_token_hash = NULL, invite_expires = NULL WHERE id = NEW.id;
+  END;
+  CREATE TRIGGER IF NOT EXISTS auth_passkey_deleted AFTER DELETE ON passkeys BEGIN
+    UPDATE users SET security_version = security_version + 1 WHERE id = OLD.user_id;
+  END;
+  CREATE TRIGGER IF NOT EXISTS auth_passkey_added AFTER INSERT ON passkeys BEGIN
+    UPDATE users SET security_version = security_version + 1 WHERE id = NEW.user_id;
+  END;
+`);
+
 // Personal access tokens for MCP clients. Only the SHA-256 hash is stored;
 // the token itself is shown once when it is created. Tokens are always
 // read-only or write-scoped and have a bounded expiry.
@@ -345,6 +389,12 @@ db.exec(`
 addColumn('mcp_tokens', 'scope', "TEXT NOT NULL DEFAULT 'read'");
 addColumn('mcp_tokens', 'expires_at', 'TEXT');
 db.exec("DELETE FROM mcp_tokens WHERE expires_at IS NULL OR datetime(expires_at) IS NULL OR datetime(expires_at) <= datetime('now')");
+db.exec(`
+  CREATE TRIGGER IF NOT EXISTS revoke_mcp_on_security_change AFTER UPDATE OF security_version ON users
+  WHEN NEW.security_version != OLD.security_version BEGIN
+    DELETE FROM mcp_tokens WHERE user_id = NEW.id;
+  END;
+`);
 
 // Expiry (opt-in per customer): servers are reminded, stopped at expiry, kept for
 // a grace period, then deleted (customer-created servers only).

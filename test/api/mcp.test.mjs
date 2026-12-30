@@ -253,6 +253,7 @@ test('expiry and administrator revocation stop token use', async () => {
   assert.equal(reset.status, 201, reset.text);
   assert.equal((await admin.patch(`/api/admin/users/${tom.userId}`, { password: 'new-password-12345' })).status, 200);
   assert.equal((await rpc(reset.json.token, { jsonrpc: '2.0', id: 1, method: 'ping' })).status, 401);
+  assert.equal((await tom.post('/api/auth/login', { email: 'mcp-tom@example.com', password: 'new-password-12345' })).status, 200);
   const securityReset = await tom.post('/api/account/mcp-tokens', { name: 'Security reset', password: 'new-password-12345' });
   assert.equal(securityReset.status, 201, securityReset.text);
   assert.equal((await admin.patch(`/api/admin/users/${tom.userId}`, { resetTotp: true })).status, 200);

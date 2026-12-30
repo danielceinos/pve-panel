@@ -25,32 +25,12 @@ import { networkOf, allNetworks } from '../network.js';
 import { adminOverview, removeDevice, syncGateway } from '../vpn.js';
 import { listTokens, revokeToken, revokeAllTokens } from '../mcpTokens.js';
 import { config } from '../config.js';
+import { authEpoch, securityVersion, sessionIsValid } from '../sessions.js';
 
 const PASSWORD = { type: 'string', minLength: 12, maxLength: 200 };
 
 function badRequest(reply, error) {
   return reply.code(400).send({ error });
-}
-
-function revokeUserMcpTokens(req, user, reason) {
-  const removed = revokeAllTokens(user.id);
-  if (removed.length) {
-    audit(req, null, 'admin_mcp_tokens_revoked', { email: user.email, reason, count: removed.length });
-  }
-  return removed.length;
-}
-
-// Keep a security change and its token revocation together if the process stops.
-function securityChange(req, user, reason, change) {
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    change();
-    revokeUserMcpTokens(req, user, reason);
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
 }
 
 export default async function adminRoutes(app) {
@@ -117,6 +97,11 @@ export default async function adminRoutes(app) {
 
     // Invited users choose their own password through the link.
     const hash = invite ? unusablePassword() : await bcrypt.hash(password, 12);
+    const actor = db.prepare('SELECT is_admin, deleting, security_version FROM users WHERE id = ?').get(req.account.id);
+    if (!actor || !actor.is_admin || actor.deleting || actor.security_version !== req.user.sv
+        || !sessionIsValid(req.sessionId, req.account.id, 'admin', req.user.sv)) {
+      return reply.code(401).send({ error: 'Sign in to continue' });
+    }
     const { lastInsertRowid } = db.prepare(
       'INSERT INTO users (email, password_hash, is_admin, totp_required, password_set) VALUES (?, ?, ?, ?, ?)',
     ).run(clean, hash, isAdmin ? 1 : 0, requireTotp ? 1 : 0, invite ? 0 : 1);
@@ -218,31 +203,31 @@ export default async function adminRoutes(app) {
       return badRequest(reply, "You can't remove your own admin rights");
     }
     if (password) {
+      const epoch = authEpoch();
       const hash = await bcrypt.hash(password, 12);
-      securityChange(req, user, 'password_reset', () => {
-        db.prepare(`UPDATE users SET password_hash = ?, password_set = 1, invite_token_hash = NULL, invite_expires = NULL
-                    WHERE id = ?`).run(hash, id);
-        audit(req, null, 'admin_password_reset', { email: user.email });
-      });
+      if (epoch !== authEpoch() || securityVersion(req.account.id) !== req.user.sv
+          || !sessionIsValid(req.sessionId, req.account.id, 'admin', req.user.sv)) {
+        return reply.code(401).send({ error: 'Sign in to continue' });
+      }
+      db.prepare(`UPDATE users SET password_hash = ?, password_set = 1, invite_token_hash = NULL, invite_expires = NULL,
+                   security_version = security_version + 1
+                  WHERE id = ?`).run(hash, id);
+      audit(req, null, 'admin_password_reset', { email: user.email });
     }
     if (typeof isAdmin === 'boolean') {
-      const changed = !!user.is_admin !== isAdmin;
-      const update = () => {
-        db.prepare('UPDATE users SET is_admin = ? WHERE id = ?').run(isAdmin ? 1 : 0, id);
-        audit(req, null, isAdmin ? 'admin_grant' : 'admin_revoke', { email: user.email });
-      };
-      if (changed) securityChange(req, user, 'admin_rights_changed', update); else update();
+      db.prepare(`UPDATE users SET is_admin = ?, security_version = security_version + (is_admin != ?) WHERE id = ?`)
+        .run(isAdmin ? 1 : 0, isAdmin ? 1 : 0, id);
+      audit(req, null, isAdmin ? 'admin_grant' : 'admin_revoke', { email: user.email });
     }
     if ('maxBackups' in req.body) {
       db.prepare('UPDATE users SET max_backups = ? WHERE id = ?').run(req.body.maxBackups, id);
       audit(req, null, 'admin_backup_limit', { email: user.email, maxBackups: req.body.maxBackups });
     }
     if (typeof req.body.totpRequired === 'boolean') {
-      const update = () => {
-        db.prepare('UPDATE users SET totp_required = ? WHERE id = ?').run(req.body.totpRequired ? 1 : 0, id);
-        audit(req, null, req.body.totpRequired ? 'admin_twofa_require' : 'admin_twofa_unrequire', { email: user.email });
-      };
-      if (req.body.totpRequired && !user.totp_required) securityChange(req, user, 'twofa_required', update); else update();
+      const required = req.body.totpRequired ? 1 : 0;
+      db.prepare(`UPDATE users SET totp_required = ?, security_version = security_version + (totp_required != ?) WHERE id = ?`)
+        .run(required, required, id);
+      audit(req, null, req.body.totpRequired ? 'admin_twofa_require' : 'admin_twofa_unrequire', { email: user.email });
     }
     if ('expiryMode' in req.body || 'expirySelfExtend' in req.body) {
       const mode = 'expiryMode' in req.body ? req.body.expiryMode : user.expiry_mode;
@@ -259,25 +244,20 @@ export default async function adminRoutes(app) {
       audit(req, null, 'admin_expiry_rule', { email: user.email, mode: mode ?? 'none', days: req.body.expiryDays, date: req.body.expiryDate });
     }
     if (req.body.removePasskeys) {
-      securityChange(req, user, 'passkeys_removed', () => {
-        const n = deleteAllPasskeys(id);   // lost device: the user signs in another way and adds new ones
-        audit(req, null, 'admin_passkeys_removed', { email: user.email, count: n });
-      });
+      const n = deleteAllPasskeys(id);
+      audit(req, null, 'admin_passkeys_removed', { email: user.email, count: n });
     }
     if (req.body.unlinkSso) {
       // The next single sign-on links again by verified email (or is refused).
-      securityChange(req, user, 'sso_unlinked', () => {
-        db.prepare('UPDATE users SET oidc_issuer = NULL, oidc_subject = NULL WHERE id = ?').run(id);
-        audit(req, null, 'admin_sso_unlink', { email: user.email });
-      });
+      db.prepare(`UPDATE users SET oidc_issuer = NULL, oidc_subject = NULL,
+                  security_version = security_version + (oidc_issuer IS NOT NULL OR oidc_subject IS NOT NULL) WHERE id = ?`).run(id);
+      audit(req, null, 'admin_sso_unlink', { email: user.email });
     }
     if (req.body.resetTotp) {
       // Lost phone and recovery codes: 2FA is removed; if required, the user
       // sets it up again at the next sign-in.
-      securityChange(req, user, 'twofa_reset', () => {
-        totp.reset(id);
-        audit(req, null, 'admin_twofa_reset', { email: user.email });
-      });
+      totp.reset(id);
+      audit(req, null, 'admin_twofa_reset', { email: user.email });
     }
 
     const limitFields = {

@@ -13,6 +13,7 @@ import { versionInfo } from '../version.js';
 import {
   authenticateToken, createToken, listTokens, revokeToken, tokenRevocationGeneration,
 } from '../mcpTokens.js';
+import { sessionIsValid } from '../sessions.js';
 
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const LATEST_PROTOCOL = PROTOCOL_VERSIONS[0];
@@ -57,23 +58,27 @@ function withDefined(obj, keys) {
 
 /** Calls the panel's own customer API as the token's user. */
 async function panelApi(req, app, method, url, payload) {
-  const token = app.jwt.sign({ sub: req.account.id, scope: 'customer' }, { expiresIn: '60s' });
-  const res = await app.inject({
-    method,
-    url,
-    payload,
-    headers: { authorization: `Bearer ${token}` },
-    remoteAddress: req.ip,
-  });
-  let data = null;
-  if (res.body) {
-    try { data = JSON.parse(res.body); } catch { data = res.body; }
+  const internal = app.createInternalSession(req.account.id, { method, url });
+  try {
+    const res = await app.inject({
+      method,
+      url,
+      payload,
+      headers: { authorization: `Bearer ${internal.token}` },
+      remoteAddress: req.ip,
+    });
+    let data = null;
+    if (res.body) {
+      try { data = JSON.parse(res.body); } catch { data = res.body; }
+    }
+    if (res.statusCode >= 400) {
+      const message = data?.error || (typeof data === 'string' && data) || `Request failed (${res.statusCode})`;
+      throw new Error(message);
+    }
+    return data;
+  } finally {
+    internal.end();
   }
-  if (res.statusCode >= 400) {
-    const message = data?.error || (typeof data === 'string' && data) || `Request failed (${res.statusCode})`;
-    throw new Error(message);
-  }
-  return data;
 }
 
 const TOOLS = [
@@ -486,8 +491,7 @@ export default async function mcpRoutes(app) {
   }, async (req, reply) => {
     // Token creation always needs the password: a recent session cookie alone
     // is not a fresh authentication factor.
-    const readUser = db.prepare('SELECT * FROM users WHERE id = ?');
-    const row = readUser.get(req.account.id);
+    const row = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(req.account.id);
     const generation = tokenRevocationGeneration(req.account.id);
     const ok = req.body.password && row
       && await bcrypt.compare(req.body.password, row.password_hash);
@@ -499,14 +503,15 @@ export default async function mcpRoutes(app) {
     }
     // A reset may complete while bcrypt is running. Do not mint a token from
     // an account state that changed during confirmation.
-    const current = readUser.get(req.account.id);
-    if (!current || current.deleting || JSON.stringify(current) !== JSON.stringify(row)
+    if (!sessionIsValid(req.sessionId, req.account.id, 'customer', req.user.sv)
       || generation !== tokenRevocationGeneration(req.account.id)) {
       return reply.code(403).send({ error: 'Account security changed. Sign in again.' });
     }
     const created = createToken(req.account.id, req.body.name, {
       scope: req.body.scope ?? 'read',
       expiresInDays: req.body.expiresInDays,
+      securityVersion: req.user.sv,
+      sessionId: req.sessionId,
     });
     audit(req, null, 'mcp_token_created', {
       tokenId: created.id, name: created.name, prefix: created.prefix, scope: created.scope, expiresAt: created.expiresAt,

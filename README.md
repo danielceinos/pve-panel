@@ -1109,6 +1109,7 @@ Key controls include:
 - Separate customer and admin HTTP servers
 - Separate customer/admin sessions
 - Weak or placeholder `JWT_SECRET` values stop startup (never auto-generated)
+- Server-side session revocation on sign-out and account security changes
 - Admin interface bound to localhost by default
 - `httpOnly` session cookies
 - `SameSite=Strict`
@@ -1126,6 +1127,11 @@ Key controls include:
 - Restricted VPN routing
 - Proxmox API token kept server-side
 - No secrets in the container image
+
+Session records and account security versions are added to the database on upgrade.
+Users must sign in again. Changes to passwords, sign-in methods or administrator
+rights revoke existing sessions. If a passkey or single sign-on is in progress
+when an account security change occurs, the user may need to start over.
 
 ### Production hardening
 
