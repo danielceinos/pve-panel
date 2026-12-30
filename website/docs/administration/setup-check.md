@@ -17,7 +17,7 @@ offered, SDN only with `CUSTOMER_NETWORKS=true`, the gateway only with `VPN_ENAB
 
 | Group | Checks |
 |---|---|
-| **Proxmox connection** | Proxmox is reachable and accepts the token (a TLS error points to `PVE_CA_FILE`), the Proxmox version, whether the certificate is verified, and whether the clocks agree (a wrong clock breaks two-factor codes). |
+| **Proxmox connection** | Proxmox is reachable over `https://` without following redirects and accepts the token (a TLS error points to `PVE_CA_FILE`), the Proxmox version, whether the certificate is verified (a warning only in explicit development/test mode), and whether the clocks agree (a wrong clock breaks two-factor codes). |
 | **Permissions of the API token** | The token's effective rights on the customer pool, every offered template, the storage new disks go to, `/sdn` and the SDN zone, and the VPN gateway VM. Uses the right privilege names for Proxmox VE 8 (`VM.Monitor`) and 9 (`VM.GuestAgent.*`). Also warns when the panel uses a `root@pam` token or one with administrator rights on the whole datacenter. |
 | **Customer servers** | Every assigned server still exists in Proxmox and sits in the pool (`PVE_POOL`). |
 | **Templates** | Every offered template is still a template, has the guest agent enabled, has a cloud-init drive (Linux), and its target storage is active with enough free space. |

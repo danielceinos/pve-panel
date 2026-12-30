@@ -868,7 +868,7 @@ Details: [Server expiry](https://sebastianflint.github.io/pve-panel/docs/adminis
 
 | Group | Checks |
 |---|---|
-| Proxmox connection | reachable, token accepted, version, certificate verified, clock |
+| Proxmox connection | reachable over https without redirects, token accepted, version, certificate verified (warning only in explicit dev/test mode), clock |
 | Permissions | the token's rights on pool, templates, storage, SDN and VPN gateway — only for features you use; PVE 8 and 9 privilege names |
 | Customer servers | assigned servers still exist and are in the pool |
 | Templates | still a template, guest agent on, cloud-init drive, free space on the target storage |
@@ -1066,19 +1066,30 @@ Key controls include:
 
 ### TLS to Proxmox
 
-For production deployments, use a trusted Proxmox certificate or provide the Proxmox CA:
+Production and native installs require an `https://` `PVE_URL` with certificate
+verification. Use a trusted Proxmox certificate or provide the CA that signed it:
 
 ```env
+PVE_URL=https://pve.example.com:8006
 PVE_CA_FILE=/app/certs/pve-root-ca.pem
+PVE_VERIFY_TLS=true
 ```
 
-Avoid:
+The API calls and the browser console WebSocket use the same URL, certificate
+checks and CA. Redirects are not followed, so the API token is only sent to
+`PVE_URL`.
 
-```env
-PVE_VERIFY_TLS=false
-```
+Plain `http://` and `PVE_VERIFY_TLS=false` are refused unless `NODE_ENV` is
+`development` or `test` **and** `PVE_ALLOW_INSECURE=true` is set. The default is
+fail closed, including when `NODE_ENV` is unset. Never use that opt-in on a real
+deployment. Unset `NODE_TLS_REJECT_UNAUTHORIZED=0` as well; it disables TLS
+verification globally and is refused outside explicit development/test mode.
 
-outside development environments.
+If an existing installation used HTTP or disabled verification, switch to HTTPS,
+remove the insecure setting, and use the CA that signed the certificate. The
+host in `PVE_URL` must match the certificate. For Docker, mount the CA file into
+the container before setting `PVE_CA_FILE` to its path inside the container.
+`PVE_CA_FILE` replaces the default trusted CAs for the Proxmox connection.
 
 ---
 

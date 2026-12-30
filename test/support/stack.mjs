@@ -119,6 +119,7 @@ export async function startStack({ env = {}, mail = false } = {}) {
     HOME: process.env.HOME ?? dir,
     DOTENV_CONFIG_PATH: path.join(dir, 'no-such.env'),   // never read a developer's .env
     NODE_ENV: 'test',
+    PVE_ALLOW_INSECURE: 'true', // the simulated Proxmox speaks plain http
     JWT_SECRET: 'a4040ad86c66f2bd4a6bb148f7782dbb8688f61020eab7a81eb0d71d85093342146f127f1ec4935f510356feba542f93',
     COOKIE_SECURE: 'false',
     DB_PATH: path.join(dir, 'panel.db'),

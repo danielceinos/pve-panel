@@ -4,10 +4,26 @@ import { config } from './config.js';
 
 const ca = config.pve.caFile ? fs.readFileSync(config.pve.caFile) : undefined;
 
+// Used by both HTTP requests and the console WebSocket, so they trust the same
+// certificate and hostname.
 export const tlsOptions = { rejectUnauthorized: config.pve.verifyTls, ca };
 export const authHeader = `PVEAPIToken=${config.pve.tokenId}=${config.pve.tokenSecret}`;
 
 const dispatcher = new Agent({ connect: tlsOptions });
+
+/** Proxmox API URL under the one configured origin. */
+export function pveUrl(path = '') {
+  return new URL(`${config.pve.url}/api2/json${path}`);
+}
+
+/** Console WebSocket URL under the same origin and TLS identity. */
+export function pveWebSocketUrl(path = '') {
+  const url = pveUrl(path);
+  if (url.protocol === 'https:') url.protocol = 'wss:';
+  else if (url.protocol === 'http:') url.protocol = 'ws:';
+  else throw new Error(`Unsupported Proxmox URL protocol: ${url.protocol}`);
+  return url;
+}
 
 export class PveError extends Error {
   constructor(status, message, errors) {
@@ -19,8 +35,9 @@ export class PveError extends Error {
 }
 
 async function request(method, path, params) {
-  const url = new URL(`${config.pve.url}/api2/json${path}`);
-  const init = { method, headers: { Authorization: authHeader }, dispatcher };
+  const url = pveUrl(path);
+  // Never follow redirects: the API token must only go to PVE_URL.
+  const init = { method, headers: { Authorization: authHeader }, dispatcher, redirect: 'manual' };
 
   if (params) {
     const body = new URLSearchParams();
@@ -46,6 +63,10 @@ async function request(method, path, params) {
     console.error('Proxmox unreachable:', err.cause?.code || err.cause?.message || err.message);
     throw new PveError(503, 'The server platform is unreachable right now. Try again in a minute.');
   }
+  if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel().catch(() => {});
+    throw new PveError(502, `Proxmox answered with a redirect (HTTP ${res.status}); check PVE_URL and the Proxmox configuration`);
+  }
   const text = await res.text();
   let json = null;
   try { json = JSON.parse(text); } catch { /* non-JSON error body */ }
@@ -66,8 +87,8 @@ async function request(method, path, params) {
 export async function probe(path) {
   const started = Date.now();
   try {
-    const res = await fetch(new URL(`${config.pve.url}/api2/json${path}`), {
-      headers: { Authorization: authHeader }, dispatcher, signal: AbortSignal.timeout(10_000),
+    const res = await fetch(pveUrl(path), {
+      headers: { Authorization: authHeader }, dispatcher, redirect: 'manual', signal: AbortSignal.timeout(10_000),
     });
     const text = await res.text();
     let json = null;
@@ -87,16 +108,20 @@ export async function probe(path) {
  * JSON, e.g. a file from a backup. Errors are thrown like other calls.
  */
 async function stream(path, params) {
-  const url = new URL(`${config.pve.url}/api2/json${path}`);
+  const url = pveUrl(path);
   if (params) {
     for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null) url.searchParams.append(k, String(v));
   }
   let res;
   try {
-    res = await fetch(url, { headers: { Authorization: authHeader }, dispatcher });
+    res = await fetch(url, { headers: { Authorization: authHeader }, dispatcher, redirect: 'manual' });
   } catch (err) {
     console.error('Proxmox unreachable:', err.cause?.code || err.cause?.message || err.message);
     throw new PveError(503, 'The server platform is unreachable right now. Try again in a minute.');
+  }
+  if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel().catch(() => {});
+    throw new PveError(502, `Proxmox answered with a redirect (HTTP ${res.status}); check PVE_URL and the Proxmox configuration`);
   }
   if (!res.ok) {
     const text = await res.text();

@@ -22,6 +22,7 @@ Generate the signing secret with `openssl rand -base64 48`, then edit `.env`
 and set at least:
 
 ```ini
+# must be https://; the Proxmox certificate is always verified
 PVE_URL=https://pve.example.com:8006
 PVE_TOKEN_ID=panel@pve!panel
 PVE_TOKEN_SECRET=your-token-secret

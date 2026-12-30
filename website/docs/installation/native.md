@@ -37,5 +37,12 @@ npm start          # production
 npm run dev        # restarts on file changes
 ```
 
-For local testing over plain http, set `COOKIE_SECURE=false`, otherwise the browser
-won't store the session cookie.
+The connection to Proxmox must use `https://` with a verified certificate. Use a
+trusted Proxmox certificate, or securely copy `/etc/pve/pve-root-ca.pem` from
+your Proxmox cluster to the panel host and set `PVE_CA_FILE` to the copied file.
+Plain `http://` and `PVE_VERIFY_TLS=false` fail at startup unless you explicitly
+opt in for local development with `NODE_ENV=development` and
+`PVE_ALLOW_INSECURE=true`; never do that on a real deployment.
+
+For local testing of the panel over plain http, set `COOKIE_SECURE=false`,
+otherwise the browser won't store the session cookie.

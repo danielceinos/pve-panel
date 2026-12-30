@@ -114,6 +114,11 @@ async function checkProxmox(c, ctx) {
           text: 'Check PVE_TOKEN_ID (user@realm!tokenname) and PVE_TOKEN_SECRET, or create a new token and restart the panel.',
           commands: [`pveum user token add ${tokenUser()} panel --privsep 0`],
         });
+    } else if (r.status >= 300 && r.status < 400) {
+      c.add('proxmox', 'pve:reach', 'error', 'Proxmox redirects the API request',
+        `HTTP ${r.status} from ${config.pve.url}. The panel does not follow redirects, so the API token is not sent elsewhere.`, {
+          text: 'Check the Proxmox configuration and set PVE_URL to its verified https:// API address, without a path.',
+        });
     } else if (r.status) {
       c.add('proxmox', 'pve:reach', 'error', 'Proxmox answers with an error', `HTTP ${r.status}: ${r.message}`);
     } else {
@@ -139,14 +144,20 @@ async function checkProxmox(c, ctx) {
       'The panel is built and tested for Proxmox VE 8 and 9.', { text: 'Upgrade Proxmox VE.' });
   }
 
-  if (!config.pve.verifyTls) {
-    c.add('proxmox', 'pve:tls', 'warn', 'The Proxmox certificate is not verified',
-      'PVE_VERIFY_TLS=false: someone in the network path could pose as Proxmox and receive the API token.', {
-        text: 'Copy the Proxmox CA to the panel, set PVE_CA_FILE and remove PVE_VERIFY_TLS=false.',
+  const pveProtocol = new URL(config.pve.url).protocol.replace(':', '');
+  const tlsProblems = [];
+  if (pveProtocol !== 'https') tlsProblems.push(`PVE_URL uses ${pveProtocol}:// instead of https://`);
+  if (!config.pve.verifyTls) tlsProblems.push('PVE_VERIFY_TLS=false disables certificate verification');
+  if (tlsProblems.length) {
+    c.add('proxmox', 'pve:tls', 'warn', 'The connection to Proxmox is not secure',
+      `${tlsProblems.join('; ')}. This is only allowed in explicit development/test mode; someone in the network path could read the API token.`, {
+        text: 'Use an https:// PVE_URL, remove PVE_VERIFY_TLS=false, and copy the Proxmox CA to the panel and set PVE_CA_FILE.',
         commands: ['scp root@<proxmox-node>:/etc/pve/pve-root-ca.pem ./certs/pve-root-ca.pem', 'PVE_CA_FILE=/app/certs/pve-root-ca.pem'],
       });
   } else {
-    c.add('proxmox', 'pve:tls', 'ok', 'The Proxmox certificate is verified');
+    c.add('proxmox', 'pve:tls', 'ok', 'The Proxmox certificate is verified',
+      config.pve.caFile ? `The API and console connections use the CA in ${config.pve.caFile}.`
+        : 'The API and console connections use the default trusted CAs.');
   }
 
   const theirs = Date.parse(r.date ?? '');

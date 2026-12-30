@@ -37,6 +37,8 @@ test('a fresh setup: connection, rights and security basics', async () => {
   const r = await run();
   assert.equal(find(r, 'pve:reach').status, 'ok');
   assert.match(find(r, 'pve:reach').title, /Proxmox VE 9\.0\.6/);
+  assert.equal(find(r, 'pve:tls').status, 'warn', 'the test mock uses plain HTTP');
+  assert.match(find(r, 'pve:tls').detail, /http:\/\/ instead of https:\/\//);
   assert.equal(find(r, 'pve:clock').status, 'ok');
   assert.equal(find(r, 'perm:/pool/customers').status, 'ok');
   assert.equal(find(r, 'perm:/sdn').status, 'ok');

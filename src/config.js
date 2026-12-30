@@ -19,6 +19,42 @@ function signingSecret() {
   return value;
 }
 
+// Plain http:// and disabled certificate verification are only for local
+// development and tests. Native installs have no NODE_ENV, so the default is
+// fail closed: production-like HTTPS with a verified certificate.
+const pveAllowInsecure = process.env.PVE_ALLOW_INSECURE === 'true';
+const pveDevMode = pveAllowInsecure && ['development', 'test'].includes(String(process.env.NODE_ENV ?? '').toLowerCase());
+if (pveAllowInsecure && !pveDevMode) {
+  throw new Error('PVE_ALLOW_INSECURE=true is only allowed when NODE_ENV is development or test');
+}
+if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0' && !pveDevMode) {
+  throw new Error('NODE_TLS_REJECT_UNAUTHORIZED=0 is not allowed outside explicit development/test mode');
+}
+
+function pveUrl(raw) {
+  let url;
+  try {
+    url = new URL(String(raw).trim().replace(/\/+$/, ''));
+  } catch {
+    throw new Error('PVE_URL must be a valid URL like https://pve.example.com:8006');
+  }
+  if (url.protocol !== 'https:' && !(pveDevMode && url.protocol === 'http:')) {
+    throw new Error('PVE_URL must use https://; plain http:// is only allowed in development/test mode with NODE_ENV and PVE_ALLOW_INSECURE=true');
+  }
+  if (url.username || url.password) {
+    throw new Error('PVE_URL must not contain a username or password; use PVE_TOKEN_ID and PVE_TOKEN_SECRET');
+  }
+  if ((url.pathname && url.pathname !== '/') || url.search || url.hash) {
+    throw new Error('PVE_URL must be only the Proxmox base address (scheme, host and port), without a path, query or fragment');
+  }
+  return `${url.protocol}//${url.host}`;
+}
+
+const pveVerifyTls = String(process.env.PVE_VERIFY_TLS ?? '').trim().toLowerCase() !== 'false';
+if (!pveVerifyTls && !pveDevMode) {
+  throw new Error('PVE_VERIFY_TLS=false is only allowed in development/test mode with NODE_ENV and PVE_ALLOW_INSECURE=true');
+}
+
 export const config = {
   // Product name shown in both interfaces (sign-in, sidebar, page titles)
   brand: {
@@ -36,10 +72,11 @@ export const config = {
   cookieSecure: process.env.COOKIE_SECURE !== 'false',
   dbPath: process.env.DB_PATH || './data/panel.db',
   pve: {
-    url: required('PVE_URL').replace(/\/+$/, ''),
+    // Must be https:// with a verified certificate outside explicit dev/test mode.
+    url: pveUrl(required('PVE_URL')),
     tokenId: required('PVE_TOKEN_ID'),
     tokenSecret: required('PVE_TOKEN_SECRET'),
-    verifyTls: process.env.PVE_VERIFY_TLS !== 'false',
+    verifyTls: pveVerifyTls,
     caFile: process.env.PVE_CA_FILE || null,
     // Pool that customer servers (including newly created ones) belong to
     pool: process.env.PVE_POOL || 'customers',

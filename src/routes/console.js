@@ -1,8 +1,7 @@
 import crypto from 'node:crypto';
 import WebSocket from 'ws';
 import { db, audit } from '../db.js';
-import { config } from '../config.js';
-import { pve, locateGuest, guestPath, authHeader, tlsOptions } from '../pve.js';
+import { pve, locateGuest, guestPath, authHeader, tlsOptions, pveWebSocketUrl } from '../pve.js';
 
 const ownedByUser = db.prepare('SELECT * FROM vms WHERE vmid = ? AND user_id = ?');
 
@@ -60,8 +59,7 @@ export default async function consoleRoutes(app) {
       return;
     }
 
-    const upstreamUrl = new URL(`${config.pve.url}${'/api2/json'}${guestPath(s.guest)}/vncwebsocket`);
-    upstreamUrl.protocol = upstreamUrl.protocol === 'http:' ? 'ws:' : 'wss:';
+    const upstreamUrl = pveWebSocketUrl(`${guestPath(s.guest)}/vncwebsocket`);
     upstreamUrl.searchParams.set('port', String(s.port));
     upstreamUrl.searchParams.set('vncticket', s.ticket);
 
@@ -70,6 +68,7 @@ export default async function consoleRoutes(app) {
       ...tlsOptions,
       handshakeTimeout: 10_000,
       maxPayload: MAX_BUFFERED_BYTES,
+      followRedirects: false,
     });
 
     // Keep at most one frame's worth of data while Proxmox connects or either

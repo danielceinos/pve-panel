@@ -28,7 +28,7 @@ function runPanel(dbPath, body) {
       HOME: process.env.HOME,
       DOTENV_CONFIG_PATH: path.join(path.dirname(dbPath), 'no-such.env'),
       JWT_SECRET: 'unit-test-secret-unit-test-secret',
-      PVE_URL: 'http://127.0.0.1:9',
+      PVE_URL: 'https://127.0.0.1:9',
       PVE_TOKEN_ID: 'panel@pve!panel',
       PVE_TOKEN_SECRET: 'x',
       DB_PATH: dbPath,
