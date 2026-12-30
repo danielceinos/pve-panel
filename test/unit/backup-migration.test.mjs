@@ -1,3 +1,4 @@
+import '../support/unit-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -24,7 +25,7 @@ test('legacy backup records stay unlinked across migrations and assignments', ()
     db.close();
     const runMigration = () => {
       const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', `await import(${JSON.stringify(new URL('../../src/db.js', import.meta.url).href)})`], {
-        env: { ...process.env, DB_PATH: file, DOTENV_CONFIG_PATH: path.join(dir, 'missing'), JWT_SECRET: 'unit-test-secret-unit-test-secret', PVE_URL: 'http://127.0.0.1:9', PVE_TOKEN_ID: 'panel@pve!panel', PVE_TOKEN_SECRET: 'x' }, encoding: 'utf8',
+        env: { ...process.env, DB_PATH: file, DOTENV_CONFIG_PATH: path.join(dir, 'missing') }, encoding: 'utf8',
       });
       assert.equal(result.status, 0, result.stderr);
     };
