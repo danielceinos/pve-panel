@@ -14,5 +14,12 @@ if (fs.existsSync(target)) {
   console.error(`${target} already exists`);
   process.exit(1);
 }
-db.exec(`VACUUM INTO '${target.replace(/'/g, "''")}'`);
+// The copy contains account records and password hashes. Restrict its permissions
+// from the moment SQLite creates it, even on a native install with a shared umask.
+const previousUmask = process.umask(0o077);
+try {
+  db.prepare('VACUUM INTO ?').run(target);
+} finally {
+  process.umask(previousUmask);
+}
 console.log(`Backup written to ${target} (${(fs.statSync(target).size / 1024).toFixed(0)} KB)`);

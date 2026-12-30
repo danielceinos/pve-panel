@@ -1,6 +1,7 @@
 import '../support/unit-env.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { statSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +16,7 @@ test('making a database copy preserves the state of work still in progress', () 
   const script = fileURLToPath(new URL('../../scripts/backup-db.js', import.meta.url));
 
   execFileSync(process.execPath, ['--disable-warning=ExperimentalWarning', script, target]);
+  if (process.platform !== 'win32') assert.equal(statSync(target).mode & 0o077, 0);
 
   const copy = new DatabaseSync(target, { readOnly: true });
   try {
