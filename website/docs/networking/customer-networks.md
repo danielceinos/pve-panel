@@ -6,7 +6,12 @@ sidebar_position: 1
 With `CUSTOMER_NETWORKS=true`, each customer who creates a server gets their own
 private network: an SDN VNet (`cu0001`, `cu0002`, …) with a `/24` subnet from
 `CUSTOMER_NET_PREFIX`, a gateway, DHCP, and NAT to the internet. All servers the
-customer creates join it. Servers you assign manually are not changed.
+customer creates join it. For manually assigned servers, the provider manages
+isolation outside the panel. Leave `TRUST_ASSIGNED_NETWORKS` off until you have
+verified the networks used by those servers, including their snapshots and
+backups. With the setting off, the panel blocks their starts, restarts and
+rollbacks. If you disable customer networks, self-service server creation is
+blocked unless you explicitly choose `TRUST_EXTERNAL_NETWORKS=true`.
 
 ```
 customer 1 ──▶ cu0001  10.100.1.0/24 ─┐
@@ -19,8 +24,8 @@ which the panel configures on every server it creates:
 
 - drop incoming traffic from other customer networks (`10.100.0.0/16`),
 - allow the customer's own subnet,
-- IP filter + MAC filter: the server can only use addresses of its own subnet,
-  so changing the IP inside the VM doesn't get around the rules.
+- Every network interface must use the customer's network and have its firewall
+  and address filters turned on. The panel's managed rules block IPv6 traffic.
 - **Outgoing:** allow the customer's own network and own VPN devices, then block
   every internal range (`CUSTOMER_BLOCKED_NETS`, default all private ranges:
   `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`,
@@ -29,9 +34,14 @@ which the panel configures on every server it creates:
   stays reachable. If `CUSTOMER_NET_DNS` is an internal server, DNS to it is
   allowed automatically.
 
-When the panel starts, it checks every customer-created server and adds any of
-these rules that are missing, so servers created before a rule existed are
-brought up to date by restarting the panel.
+The panel checks configuration and firewall service status before it starts a
+managed server. At startup it reports older servers that need attention; it
+does not rewrite running servers or stop them automatically. Proxmox applies
+rules asynchronously, and its API cannot tell the panel which rules the host
+is enforcing at that instant. Use separate network controls to block guest
+traffic to other customers and management networks. Test those controls on
+your Proxmox nodes before giving customers access, including during startup and
+after a restore. See [Production hardening](../security/production-hardening.md).
 
 One-time host setup:
 
@@ -43,6 +53,12 @@ systemctl disable --now dnsmasq
 # 2. Rights for the panel to create VNets/subnets and apply SDN changes
 pveum role add PanelNetwork --privs "SDN.Allocate SDN.Audit SDN.Use"
 pveum acl modify /sdn --users panel@pve --roles PanelNetwork
+
+# Read-only: verify the datacenter firewall and each node's firewall service.
+pveum role add PanelAudit --privs "Sys.Audit"
+pveum acl modify / --users panel@pve --roles PanelAudit --propagate 0
+# Repeat for each node that runs customer servers.
+pveum acl modify /nodes/pve1 --users panel@pve --roles PanelAudit --propagate 0
 
 # 3. Let customers' DHCP requests reach the host. No --source on purpose:
 #    a server asking for an address doesn't have one yet, so its request comes

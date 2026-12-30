@@ -17,7 +17,7 @@ let windows; // the disk of VM 201
 before(async () => {
   stack = await startStack({ env: { UPLOAD_MAX_MB: '30' } });
   lena = await stack.customerWith('lena@example.com');
-  const vm = (vmid, type, cfg) => stack.mock.vms.set(vmid, { vmid, node: 'pve1', type, name: `vm${vmid}`, pool: 'customers', status: 'running',
+  const vm = (vmid, type, cfg) => stack.mock.vms.set(vmid, { ...stack.mock.identity(), vmid, node: 'pve1', type, name: `vm${vmid}`, pool: 'customers', status: 'running',
     maxcpu: 2, maxmem: 2 ** 31, maxdisk: 2 ** 35, cfg: { cores: 2, memory: 2048, ...cfg } });
   vm(201, 'qemu', { ostype: 'win11' });
   vm(202, 'lxc', { ostype: 'debian' });

@@ -1,6 +1,10 @@
 # HTTPS in front of the customer panel. Caddy obtains and renews a Let's Encrypt
 # certificate for PANEL_DOMAIN automatically (ports 80 and 443 must reach this
 # host, and the DNS name must point to it). WebSockets (console) pass through.
+#
+# docker-compose.caddy.yml gives Caddy a fixed address on the dedicated network and
+# trusts only that address for forwarding headers. By default Caddy replaces
+# client-supplied X-Forwarded-* values on incoming requests.
 {$PANEL_DOMAIN} {
 	encode zstd gzip
 	reverse_proxy panel:3000

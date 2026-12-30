@@ -90,6 +90,11 @@ const ACTION_LABELS = {
   admin_passkeys_removed: 'Removed passkeys of a user',
   mcp_token_created: 'Created MCP token',
   mcp_token_revoked: 'Removed MCP token',
+  mcp_tokens_revoked: 'Removed MCP tokens',
+  admin_mcp_token_revoked: 'Removed a customer MCP token',
+  admin_mcp_tokens_revoked: 'Removed customer MCP tokens',
+  mcp_tool_denied: 'Denied MCP tool',
+  mcp_tool_failed: 'MCP tool failed',
   mcp_tool_call: 'Used MCP tool',
   cli_twofa_reset: 'Reset two-factor authentication (command line)',
   sso_login_failed: 'Failed single sign-on',
@@ -222,6 +227,9 @@ export function createAdmin({ root, api, toast, fail, confirmAction, promptText,
   /** Power and delete buttons, only for servers assigned to a customer. */
   function serverActions(v) {
     if (!v.userId || v.status === 'missing') return '';
+    if (!v.identityVerified && v.state !== 'creating' && v.state !== 'deleting') {
+      return '<button class="btn" data-server-action="verify">Verify assignment</button>';
+    }
     const idle = v.state === 'ready' || v.state === 'failed';
     const on = v.status === 'running';
     const b = (action, ic, label, enabled, cls = '') =>
@@ -263,6 +271,15 @@ export function createAdmin({ root, api, toast, fail, confirmAction, promptText,
   };
 
   async function serverAction(vm, action) {
+    if (action === 'verify') {
+      if (!(await confirmAction(`Have you checked in Proxmox that server ${vm.vmid} belongs to ${vm.owner}? This grants them access to the current guest.`, 'Verify assignment'))) return;
+      try {
+        await api(`/api/admin/vms/${vm.vmid}`, { method: 'PUT', body: { userId: vm.userId, label: vm.label || '' } });
+        toast(`Assignment for server ${vm.vmid} verified`);
+        await load({ quiet: true });
+      } catch (err) { fail(err); }
+      return;
+    }
     if (action === 'expiry') { editServerExpiry(vm); return; }
     if (action === 'delete') {
       const answer = await promptText(`Type ${vm.vmid} to delete “${vm.name}” of ${vm.owner}`, {
@@ -322,6 +339,7 @@ export function createAdmin({ root, api, toast, fail, confirmAction, promptText,
           ${v.state === 'creating' ? '<span class="tag">being created</span>' : ''}
           ${v.state === 'deleting' ? '<span class="tag">being deleted</span>' : ''}
           ${v.state === 'failed' ? '<span class="tag warn">setup failed</span>' : ''}
+          ${v.userId && v.status !== 'missing' && !v.identityVerified && v.state !== 'creating' && v.state !== 'deleting' ? '<span class="tag warn">assignment needs verification</span>' : ''}
           ${v.createdByCustomer ? '<span class="tag">created by customer</span>' : ''}
           ${expiryTag(v)}
         </td>
@@ -348,6 +366,12 @@ export function createAdmin({ root, api, toast, fail, confirmAction, promptText,
     const userId = select.value ? Number(select.value) : null;
     const label = input.value.trim();
 
+    if (userId && !vm.identityVerified && vm.userId === userId && vm.state !== 'creating' && vm.state !== 'deleting'
+        && !(await confirmAction(`Have you checked in Proxmox that server ${vmid} belongs to ${vm.owner}? Saving grants them access to the current guest.`, 'Verify assignment'))) {
+      renderServerRows();
+      return;
+    }
+
     select.disabled = input.disabled = true;
     try {
       if (!userId) {
@@ -361,7 +385,7 @@ export function createAdmin({ root, api, toast, fail, confirmAction, promptText,
           body: label ? { userId, label } : { userId },
         });
         const ownerChanged = vm.userId !== userId;
-        Object.assign(vm, { userId, owner: res.owner, label: res.label });
+        Object.assign(vm, { userId, owner: res.owner, label: res.label, identityVerified: true });
         toast(ownerChanged ? `Server ${vmid} assigned to ${res.owner}` : 'Name saved');
       }
     } catch (err) {
@@ -456,6 +480,7 @@ export function createAdmin({ root, api, toast, fail, confirmAction, promptText,
                   ${u.invite && st.email?.configured ? '<button class="btn" data-resend-invite>Resend invitation</button>' : ''}
                   <button class="btn" data-limits>Limits</button>
                   <button class="btn" data-twofa>Sign-in</button>
+                  ${u.mcpTokenCount ? `<button class="btn" data-mcp>MCP tokens (${u.mcpTokenCount})</button>` : ''}
                   <button class="btn" data-reset>Reset password</button>
                   ${self ? '' : `<button class="btn" data-toggle-admin>${u.isAdmin ? 'Remove admin' : 'Make admin'}</button>`}
                   ${self ? '' : '<button class="btn danger" data-delete-user>Delete</button>'}`}
@@ -544,6 +569,37 @@ export function createAdmin({ root, api, toast, fail, confirmAction, promptText,
       renderUsers();
       watchDeletions();
     } catch (err) { fail(err); }
+  }
+
+  async function manageMcpTokens(user) {
+    const dialog = document.getElementById('mcp-admin');
+    const list = document.getElementById('mcp-admin-list');
+    document.getElementById('mcp-admin-title').textContent = `MCP tokens for ${user.email}`;
+    async function refresh() {
+      const { tokens } = await api(`/api/admin/users/${user.id}/mcp-tokens`);
+      list.innerHTML = tokens.length ? `<ul class="passkey-list">${tokens.map((t) => `
+        <li data-token-id="${t.id}"><div><strong>${esc(t.name)}</strong>
+        <span class="muted small">${esc(t.prefix)}… · ${t.scope === 'write' ? 'Read and write' : 'Read only'} · expires ${esc(t.expiresAt)} UTC</span></div>
+        <button type="button" class="btn danger" data-revoke-mcp>Remove</button></li>`).join('')}</ul>`
+        : '<p class="muted">No active tokens.</p>';
+      list.querySelectorAll('[data-revoke-mcp]').forEach((button) => {
+        button.onclick = async () => {
+          const token = tokens.find((t) => t.id === Number(button.closest('[data-token-id]').dataset.tokenId));
+          if (!(await confirmAction(`Remove the token “${token.name}” for ${user.email}?`, 'Remove'))) return;
+          try {
+            await api(`/api/admin/users/${user.id}/mcp-tokens/${token.id}`, { method: 'DELETE' });
+            toast('Token removed');
+            await refresh();
+          } catch (err) { fail(err); }
+        };
+      });
+    }
+    try { await refresh(); } catch (err) { return fail(err); }
+    dialog.returnValue = '';
+    dialog.showModal();
+    dialog.addEventListener('close', async () => {
+      try { st.users = await api('/api/admin/users'); renderUsers(); } catch (err) { fail(err); }
+    }, { once: true });
   }
 
   /** Require / not require 2FA for a user, or reset it (lost phone). */
@@ -1396,7 +1452,8 @@ export function createAdmin({ root, api, toast, fail, confirmAction, promptText,
                 if (d?.error) detail = d.error;
                 if (d?.reason && a.action.includes('sso')) detail = d.reason;
                 if (d?.passkey) detail = d.reason ? `passkey: ${d.reason}` : 'with a passkey';
-                if (d?.tool && a.action === 'mcp_tool_call') detail = d.tool;
+                if (d?.tool && a.action.startsWith('mcp_tool_')) detail = `${d.tool} · token ${d.tokenId ?? '?'} (${d.tokenPrefix ?? ''})`;
+                if (d?.tokenId && a.action === 'admin_mcp_token_revoked') detail = `${d.email} · ${d.name} (${d.prefix})`;
                 if (d?.name && a.action.startsWith('mcp_token')) detail = d.name;
                 if (d?.file && a.action === 'file_upload') detail = d.file;
               } catch { /* ignore */ }
@@ -1600,6 +1657,11 @@ export function createAdmin({ root, api, toast, fail, confirmAction, promptText,
     const userRow = t.closest('[data-user]');
     if (!userRow) return;
     const user = st.users.find((u) => u.id === Number(userRow.dataset.user));
+
+    if (t.hasAttribute('data-mcp')) {
+      manageMcpTokens(user);
+      return;
+    }
 
     if (t.hasAttribute('data-twofa')) {
       editTwoFactor(user);

@@ -9,6 +9,12 @@ Deleting stops the server if needed and removes it with its disks and snapshots
 (type the server ID to confirm). Unassigned servers, templates and the VPN gateway
 can't be controlled or deleted from the panel.
 
+Before passing a server to another customer, stop it, remove the previous
+customer's credentials and remote access, and place all of its network interfaces
+on the intended network in Proxmox. The panel refuses an assignment while a
+network interface is still on another customer's private network. Transferred
+servers are treated as manually assigned, so the provider manages their isolation.
+
 **Deleting a customer** removes everything that belongs to them, in the
 background: their servers are stopped and deleted, their VPN devices removed from
 the gateway, their private VNet and subnet deleted from Proxmox (SDN applied),
@@ -37,3 +43,9 @@ npm run vm:assign -- 101 customer@example.com "Web server"
 
 `vm:assign` looks the guest up in the cluster, so it detects VM vs container
 automatically.
+
+After a panel upgrade, old assignments need a manual check and reassignment. First
+confirm in Proxmox that the server really belongs to that customer, then assign it
+again. Proxmox VE 9.2.33 or newer must provide the guest identity. If it is missing,
+upgrade every node and make a configuration change on the guest on an upgraded node.
+Do not reassign a server just because its numeric ID is the same.

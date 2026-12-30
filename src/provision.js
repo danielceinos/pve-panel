@@ -1,15 +1,16 @@
+import crypto from 'node:crypto';
 import { db, audit } from './db.js';
 import { config } from './config.js';
 import {
   pve, clusterGuests, locateTemplate, waitTask, bootDiskKey, diskSizeGb, serial,
-  invalidateGuestCache, guestPath,
+  invalidateGuestCache, guestPath, guestForBinding, guestIdentityMatches, verifyGuestIdentity, sleep,
 } from './pve.js';
-import { ensureNetwork, isolateGuest, nicModel } from './network.js';
+import { ensureNetwork, isolateGuest, nicModel, requireNetworkMode, assertFirewallActive, checkGuestNetwork } from './network.js';
 import { setupWindows, windowsPasswordProblem } from './windows.js';
 import { agentExec } from './agent.js';
 import { expiryForNewServer } from './expiry.js';
 import { activeRun } from './winupdate.js';
-import { forgetServerBackups } from './backups.js';
+import { forgetServerBackups, beginGuestOperation, trackGuestOperation } from './backups.js';
 import { offeredContainerTemplates, containerRow, containerParams, containerMac } from './containers.js';
 
 const MB = 1024 ** 2;
@@ -45,8 +46,8 @@ export function diskTotalGb(cfg) {
  * was requested.
  */
 export async function usageOf(userId) {
-  const rows = db.prepare('SELECT vmid, state, spec FROM vms WHERE user_id = ?').all(userId);
-  const guests = await clusterGuests();
+  const rows = db.prepare('SELECT * FROM vms WHERE user_id = ?').all(userId);
+  const guests = await clusterGuests(true);
   const usage = { servers: 0, cores: 0, memoryMb: 0, diskGb: 0 };
   await Promise.all(rows.map(async (row) => {
     usage.servers += 1;
@@ -58,7 +59,12 @@ export async function usageOf(userId) {
       usage.diskGb += spec.diskGb;
       return;
     }
-    if (!guest) return;
+    if (!guestIdentityMatches(row, guest)) {
+      usage.cores += spec?.cores ?? 0;
+      usage.memoryMb += spec?.memoryMb ?? 0;
+      usage.diskGb += spec?.diskGb ?? 0;
+      return;
+    }
     try {
       const cfg = await pve.get(`${guestPath(guest)}/config`); // pending values included
       usage.cores += (Number(cfg.cores) || 1) * (Number(cfg.sockets) || 1);
@@ -147,6 +153,7 @@ function applySetupRules(spec, offered) {
 export async function createServer(req, spec) {
   const account = req.account;
   if (!account.can_create) throw new ProvisionError(403, 'Creating servers is not enabled for your account');
+  requireNetworkMode();
   if (creatingFor.has(account.id)) {
     throw new ProvisionError(409, 'Another server is being created. Wait until it has finished.');
   }
@@ -180,9 +187,16 @@ export async function createServer(req, spec) {
     if (over.length) throw new ProvisionError(409, `This exceeds your plan: ${over.join(', ')}`);
 
     // The customer's private network (created with their first server)
+    if (config.network.enabled) {
+      await assertFirewallActive(`/nodes/${encodeURIComponent(isContainer ? ctRow.node : tpl.node)}/`);
+      if (!isContainer && Number((await pve.get(`${guestPath(tpl)}/config`)).onboot ?? 0) !== 0) {
+        throw new ProvisionError(409, 'Turn off automatic host boot on the template before cloning it');
+      }
+    }
     const net = config.network.enabled ? await ensureNetwork(account.id) : null;
 
     // Reserve ID + start clone, serialised against other creations
+    const marker = `PVE Panel creation ${crypto.randomUUID()}`;
     const { vmid, upid } = await serial(async () => {
       // Proxmox's next free ID, skipping IDs the panel still has records for
       // (e.g. a VM that was deleted directly in Proxmox but is still assigned here).
@@ -199,13 +213,14 @@ export async function createServer(req, spec) {
         }
       }
       const task = isContainer
-        ? await pve.post(`/nodes/${encodeURIComponent(ctRow.node)}/lxc`, containerParams({ vmid: id, row: ctRow, spec, net, pool: config.pve.pool }))
+        ? await pve.post(`/nodes/${encodeURIComponent(ctRow.node)}/lxc`, { ...containerParams({ vmid: id, row: ctRow, spec, net, pool: config.pve.pool }), description: marker })
         : await pve.post(`/nodes/${encodeURIComponent(tpl.node)}/qemu/${tpl.vmid}/clone`, {
           newid: id,
           name: spec.hostname,
           full: 1,
           storage: tplRow.storage || undefined,
           pool: config.pve.pool,
+          description: marker,
         });
       return { vmid: id, upid: task };
     });
@@ -223,8 +238,8 @@ export async function createServer(req, spec) {
     background = true;
     const actor = { account: { id: account.id }, ip: req.ip };
     (isContainer
-      ? finishContainer(actor, ctRow.node, vmid, upid, net)
-      : finishCreate(actor, tpl.node, vmid, upid, spec, tplRow, net))
+      ? finishContainer(actor, ctRow.node, vmid, upid, net, { marker })
+      : finishCreate(actor, tpl.node, vmid, upid, spec, tplRow, net, { marker }))
       .finally(() => creatingFor.delete(account.id));
 
     return vmid;
@@ -235,22 +250,57 @@ export async function createServer(req, spec) {
 
 const setProgress = db.prepare('UPDATE vms SET progress = ? WHERE vmid = ?');
 
+async function bindNewGuest(vmid, type, node, upid, marker, assignment) {
+  if (typeof upid !== 'string' || !upid.startsWith('UPID:')) throw new Error('Cannot verify the creation task');
+  const taskPath = `/nodes/${encodeURIComponent(node)}/tasks/${encodeURIComponent(upid)}/status`;
+  for (;;) {
+    if ((await pve.get(taskPath)).status !== 'running') throw new Error('Could not verify the guest before creation finished');
+    const guest = (await clusterGuests(true)).get(vmid);
+    if (guest?.type === type && guest.lock === (type === 'qemu' ? 'clone' : 'create')
+        && guestIdentityMatches({ vmid, type, guest_uid: guest.uid, guest_rtime: guest.rtime }, guest)
+        && (await pve.get(taskPath)).status === 'running') {
+      await waitTask(node, upid);
+      const fresh = await guestForBinding(vmid);
+      if (fresh.uid !== guest.uid || fresh.rtime !== guest.rtime || fresh.type !== type) {
+        throw new Error('The guest changed during creation');
+      }
+      const cfg = await pve.get(`${guestPath(fresh)}/config`);
+      if (cfg.description !== marker) throw new Error('The created guest could not be verified');
+      const result = db.prepare(`UPDATE vms SET guest_uid = ?, guest_rtime = ?
+        WHERE vmid = ? AND type = ? AND state = 'creating' AND guest_uid IS NULL AND guest_rtime IS NULL AND assignment_token = ?`)
+        .run(guest.uid, guest.rtime, vmid, type, assignment);
+      if (!result.changes) throw new Error('The server assignment changed during setup');
+      return db.prepare('SELECT * FROM vms WHERE vmid = ?').get(vmid);
+    }
+    await sleep(200);
+  }
+}
+
 async function finishCreate(actor, node, vmid, cloneUpid, spec, tplRow, net, {
-  mac = null, done = 'server_created', failed = 'server_create_failed',
+  mac = null, marker, done = 'server_created', failed = 'server_create_failed',
 } = {}) {
   const path = `/nodes/${encodeURIComponent(node)}/qemu/${vmid}`;
   const progress = (text) => setProgress.run(text, vmid);
   const windows = spec.setup === 'windows';
+  let assignment = db.prepare('SELECT assignment_token FROM vms WHERE vmid = ?').get(vmid)?.assignment_token;
   try {
+    const identityRow = await bindNewGuest(vmid, 'qemu', node, cloneUpid, marker, assignment);
+    assignment = identityRow.assignment_token;
     await waitTask(node, cloneUpid);
+    await verifyGuestIdentity(identityRow);
+    await pve.put(`${path}/config`, { delete: 'description' });
 
     progress('Configuring');
     const cfg = await pve.get(`${path}/config`);
-    const params = { cores: spec.cores, sockets: 1, memory: spec.memoryMb };
+    const params = { cores: spec.cores, sockets: 1, memory: spec.memoryMb, onboot: 0 };
     if (net) {
       // Customer's VNet, firewall on for isolation. A kept MAC (reinstall) gets
       // the same DHCP address again; otherwise Proxmox assigns a new one.
-      params.net0 = `${nicModel(cfg.net0)}${mac ? `=${mac}` : ''},bridge=${net.vnet},firewall=1`;
+      const nics = Object.keys(cfg).filter((key) => /^net\d+$/.test(key));
+      if (!nics.includes('net0')) nics.push('net0');
+      for (const key of nics) {
+        params[key] = `${nicModel(cfg[key])}${key === 'net0' && mac ? `=${mac}` : ''},bridge=${net.vnet},firewall=1`;
+      }
     } else if (mac && cfg.net0) {
       params.net0 = cfg.net0.replace(/^(\w+)=([0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5})/, `$1=${mac}`);
     }
@@ -262,6 +312,7 @@ async function finishCreate(actor, node, vmid, cloneUpid, spec, tplRow, net, {
       if (spec.sshKeys) params.sshkeys = encodeURIComponent(`${spec.sshKeys.trim()}\n`);
     }
     await pve.put(`${path}/config`, params);
+    await verifyGuestIdentity(identityRow);
     if (net) await isolateGuest(path, net);
 
     const disk = bootDiskKey(cfg);
@@ -272,6 +323,8 @@ async function finishCreate(actor, node, vmid, cloneUpid, spec, tplRow, net, {
     }
 
     progress('Starting');
+    await checkGuestNetwork(path, identityRow);
+    await verifyGuestIdentity(identityRow);
     await waitTask(node, await pve.post(`${path}/status/start`));
 
     if (windows) {
@@ -282,14 +335,17 @@ async function finishCreate(actor, node, vmid, cloneUpid, spec, tplRow, net, {
         password: spec.password,
         net,
         progress,
+        verify: () => verifyGuestIdentity(identityRow),
       });
     }
 
-    db.prepare("UPDATE vms SET state = 'ready', error = NULL, progress = NULL WHERE vmid = ?").run(vmid);
+    await verifyGuestIdentity(identityRow);
+    db.prepare("UPDATE vms SET state = 'ready', error = NULL, progress = NULL WHERE vmid = ? AND user_id = ? AND guest_uid = ? AND guest_rtime = ? AND assignment_token = ? AND state = 'creating'")
+      .run(vmid, actor.account.id, identityRow.guest_uid, identityRow.guest_rtime, identityRow.assignment_token);
     audit(actor, vmid, done);
   } catch (err) {
-    db.prepare("UPDATE vms SET state = 'failed', error = ?, progress = NULL WHERE vmid = ?")
-      .run(String(err.message).slice(0, 500), vmid);
+    db.prepare("UPDATE vms SET state = 'failed', error = ?, progress = NULL WHERE vmid = ? AND user_id = ? AND assignment_token IS ? AND state = 'creating'")
+      .run(String(err.message).slice(0, 500), vmid, actor.account.id, assignment ?? null);
     audit(actor, vmid, failed, { error: err.message });
   } finally {
     invalidateGuestCache();
@@ -297,22 +353,31 @@ async function finishCreate(actor, node, vmid, cloneUpid, spec, tplRow, net, {
 }
 
 /** After Proxmox created a container: isolate it in the customer's network and start it. */
-async function finishContainer(actor, node, vmid, createUpid, net, { done = 'server_created', failed = 'server_create_failed' } = {}) {
+async function finishContainer(actor, node, vmid, createUpid, net, { marker, done = 'server_created', failed = 'server_create_failed' } = {}) {
   const path = `/nodes/${encodeURIComponent(node)}/lxc/${vmid}`;
   const progress = (text) => setProgress.run(text, vmid);
+  let assignment = db.prepare('SELECT assignment_token FROM vms WHERE vmid = ?').get(vmid)?.assignment_token;
   try {
+    const identityRow = await bindNewGuest(vmid, 'lxc', node, createUpid, marker, assignment);
+    assignment = identityRow.assignment_token;
     await waitTask(node, createUpid);
+    await verifyGuestIdentity(identityRow);
+    await pve.put(`${path}/config`, { delete: 'description' });
     if (net) {
       progress('Securing the network');
       await isolateGuest(path, net);
     }
     progress('Starting');
+    await checkGuestNetwork(path, identityRow);
+    await verifyGuestIdentity(identityRow);
     await waitTask(node, await pve.post(`${path}/status/start`));
-    db.prepare("UPDATE vms SET state = 'ready', error = NULL, progress = NULL WHERE vmid = ?").run(vmid);
+    await verifyGuestIdentity(identityRow);
+    db.prepare("UPDATE vms SET state = 'ready', error = NULL, progress = NULL WHERE vmid = ? AND user_id = ? AND guest_uid = ? AND guest_rtime = ? AND assignment_token = ? AND state = 'creating'")
+      .run(vmid, actor.account.id, identityRow.guest_uid, identityRow.guest_rtime, identityRow.assignment_token);
     audit(actor, vmid, done);
   } catch (err) {
-    db.prepare("UPDATE vms SET state = 'failed', error = ?, progress = NULL WHERE vmid = ?")
-      .run(String(err.message).slice(0, 500), vmid);
+    db.prepare("UPDATE vms SET state = 'failed', error = ?, progress = NULL WHERE vmid = ? AND user_id = ? AND assignment_token IS ? AND state = 'creating'")
+      .run(String(err.message).slice(0, 500), vmid, actor.account.id, assignment ?? null);
     audit(actor, vmid, failed, { error: err.message });
   } finally {
     invalidateGuestCache();
@@ -335,6 +400,7 @@ export async function reinstallServer(req, row, input) {
     throw new ProvisionError(403, 'Only servers you created yourself can be reinstalled');
   }
   if (!account.can_create) throw new ProvisionError(403, 'Reinstalling is not enabled for your account');
+  requireNetworkMode(row);
   if (activeRun(row.vmid)) throw new ProvisionError(409, 'Windows updates are being installed on this server. Wait until they have finished.');
   if (row.expired_at) throw new ProvisionError(403, 'This server has expired. Extend it first.');
   if (!['ready', 'failed'].includes(row.state)) {
@@ -343,14 +409,15 @@ export async function reinstallServer(req, row, input) {
   if (creatingFor.has(account.id)) {
     throw new ProvisionError(409, 'Another server is being set up. Wait until it has finished.');
   }
+  const releaseGuest = beginGuestOperation(row.vmid);
   creatingFor.add(account.id);
 
   let background = false;
   try {
     const vmid = row.vmid;
     const old = row.spec ? JSON.parse(row.spec) : {};
-    const guest = (await clusterGuests(true)).get(vmid) ?? null; // may be gone after a failed attempt
-    const oldCfg = guest ? await pve.get(`${guestPath(guest)}/config`) : {};
+    const guest = await verifyGuestIdentity(row);
+    const oldCfg = await pve.get(`${guestPath(guest)}/config`);
     const oldDisk = bootDiskKey(oldCfg);
     const isContainer = row.type === 'lxc';
     const mac = (isContainer ? containerMac(oldCfg.net0) : /=([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})/.exec(oldCfg.net0 ?? '')?.[1])
@@ -379,15 +446,29 @@ export async function reinstallServer(req, row, input) {
     applySetupRules(spec, offered);
     const tpl = isContainer ? null : await locateTemplate(spec.templateId);
     const templateRef = isContainer ? spec.templateId : tpl.vmid;
+    if (config.network.enabled) {
+      await assertFirewallActive(`/nodes/${encodeURIComponent(isContainer ? ctRow.node : tpl.node)}/`);
+      if (!isContainer && Number((await pve.get(`${guestPath(tpl)}/config`)).onboot ?? 0) !== 0) {
+        throw new ProvisionError(409, 'Turn off automatic host boot on the template before cloning it');
+      }
+    }
     const net = config.network.enabled ? await ensureNetwork(account.id) : null;
 
+    // Recheck the assignment after all asynchronous validation.
+    const current = db.prepare('SELECT v.*, u.deleting FROM vms v JOIN users u ON u.id = v.user_id WHERE v.vmid = ?').get(vmid);
+    if (!current || current.assignment_token !== row.assignment_token || current.lifecycle_id !== row.lifecycle_id
+        || current.deleting || !['ready', 'failed'].includes(current.state)) {
+      throw new ProvisionError(409, 'The server assignment or state has changed.');
+    }
     // The row keeps the ID reserved: new creations skip IDs the panel knows.
-    db.prepare(`
+    await verifyGuestIdentity(row);
+    const updated = db.prepare(`
       UPDATE vms SET state = 'creating', error = NULL, progress = 'Removing the old installation', spec = ?, ostype = NULL
-      WHERE vmid = ?`).run(JSON.stringify({
+      WHERE vmid = ? AND assignment_token = ?`).run(JSON.stringify({
       cores: spec.cores, memoryMb: spec.memoryMb, diskGb: spec.diskGb, template: templateRef,
       hostname: spec.hostname, mac, reinstalledAt: new Date().toISOString(),
-    }), vmid);
+    }), vmid, row.assignment_token);
+    if (!updated.changes) throw new ProvisionError(409, 'The server assignment changed');
     // Things that belonged to the old installation
     db.prepare('DELETE FROM tasks WHERE vmid = ?').run(vmid);
     db.prepare('DELETE FROM tailscale WHERE vmid = ?').run(vmid);
@@ -396,18 +477,25 @@ export async function reinstallServer(req, row, input) {
     background = true;
     const actor = { account: { id: account.id }, ip: req.ip };
     (async () => {
+      let assignment = row.assignment_token;
       try {
         if (guest) {
-          const path = guestPath(guest);
-          if (guest.status !== 'stopped') await waitTask(guest.node, await pve.post(`${path}/status/stop`));
-          await waitTask(guest.node, await pve.del(path, { purge: 1, 'destroy-unreferenced-disks': 1 }));
+          let current = await verifyGuestIdentity(row);
+          if (current.status !== 'stopped') await waitTask(current.node, await pve.post(`${guestPath(current)}/status/stop`));
+          current = await verifyGuestIdentity(row);
+          await waitTask(current.node, await pve.del(guestPath(current), { purge: 1, 'destroy-unreferenced-disks': 1 }));
           invalidateGuestCache();
         }
+        const cleared = db.prepare('UPDATE vms SET guest_uid = NULL, guest_rtime = NULL WHERE vmid = ? AND user_id = ? AND guest_uid = ? AND guest_rtime = ? AND assignment_token = ?')
+          .run(vmid, row.user_id, row.guest_uid, row.guest_rtime, row.assignment_token);
+        if (!cleared.changes) throw new Error('The server assignment changed during reinstall');
+        assignment = db.prepare('SELECT assignment_token FROM vms WHERE vmid = ?').get(vmid)?.assignment_token;
+        const marker = `PVE Panel creation ${crypto.randomUUID()}`;
         if (isContainer) {
           setProgress.run('Creating the container', vmid);
           const upid = await serial(() => pve.post(`/nodes/${encodeURIComponent(ctRow.node)}/lxc`,
-            containerParams({ vmid, row: ctRow, spec, net, pool: config.pve.pool, mac })));
-          await finishContainer(actor, ctRow.node, vmid, upid, net, { done: 'server_reinstalled', failed: 'server_reinstall_failed' });
+            { ...containerParams({ vmid, row: ctRow, spec, net, pool: config.pve.pool, mac }), description: marker }));
+          await finishContainer(actor, ctRow.node, vmid, upid, net, { marker, done: 'server_reinstalled', failed: 'server_reinstall_failed' });
           return;
         }
         setProgress.run('Copying the image', vmid);
@@ -417,20 +505,25 @@ export async function reinstallServer(req, row, input) {
           full: 1,
           storage: tplRow.storage || undefined,
           pool: config.pve.pool,
+          description: marker,
         }));
         await finishCreate(actor, tpl.node, vmid, upid, spec, tplRow, net, {
-          mac, done: 'server_reinstalled', failed: 'server_reinstall_failed',
+          mac, marker, done: 'server_reinstalled', failed: 'server_reinstall_failed',
         });
       } catch (err) {
-        db.prepare("UPDATE vms SET state = 'failed', error = ?, progress = NULL WHERE vmid = ?")
-          .run(`Reinstalling failed: ${err.message}`.slice(0, 500), vmid);
+        db.prepare("UPDATE vms SET state = 'failed', error = ?, progress = NULL WHERE vmid = ? AND user_id = ? AND assignment_token IS ? AND state = 'creating'")
+          .run(`Reinstalling failed: ${err.message}`.slice(0, 500), vmid, actor.account.id, assignment ?? null);
         audit(actor, vmid, 'server_reinstall_failed', { error: err.message });
         invalidateGuestCache();
       } finally {
+        // A failed/interrupted reinstall may still have a task in Proxmox.
+        // Keep its lease for an administrator to check.
+        if (db.prepare('SELECT state FROM vms WHERE vmid = ?').get(vmid)?.state === 'ready') releaseGuest();
         creatingFor.delete(account.id);
       }
     })();
   } finally {
+    if (!background) releaseGuest();
     if (!background) creatingFor.delete(account.id);
   }
 }
@@ -465,10 +558,11 @@ export async function resizeServer(req, row, { cores, memoryMb, diskGb, restart 
   if (row.expired_at) throw new ProvisionError(403, 'This server has expired. Extend it first.');
   if (row.state !== 'ready') throw new ProvisionError(409, 'Wait until the current operation on this server has finished');
   if (resizing.has(row.vmid)) throw new ProvisionError(409, 'This server is already being resized');
+  const releaseGuest = beginGuestOperation(row.vmid);
   resizing.add(row.vmid);
+  let uncertain = false;
   try {
-    const guest = (await clusterGuests(true)).get(row.vmid);
-    if (!guest) throw new ProvisionError(404, 'Server not found');
+    const guest = await verifyGuestIdentity(row);
     const path = guestPath(guest);
     const cfg = await pve.get(`${path}/config`); // includes pending values
     const windows = /^w/.test(cfg.ostype ?? '');
@@ -502,14 +596,21 @@ export async function resizeServer(req, row, { cores, memoryMb, diskGb, restart 
     const running = guest.status === 'running';
     const container = guest.type === 'lxc'; // containers take new CPU/memory limits right away
     if (cpuMemChanged) {
+      await verifyGuestIdentity(row);
       await pve.put(`${path}/config`, container
         ? { cores: next.cores, memory: next.memoryMb }
         : { cores: next.cores, sockets: 1, memory: next.memoryMb });
     }
     if (diskChanged) {
       try {
-        await waitTask(guest.node, await pve.put(`${path}/resize`, { disk, size: `${next.diskGb}G` }));
+        await verifyGuestIdentity(row);
+        uncertain = true;
+        const resizeUpid = await pve.put(`${path}/resize`, { disk, size: `${next.diskGb}G` });
+        trackGuestOperation(row.vmid, guest.node, resizeUpid ?? null);
+        await waitTask(guest.node, resizeUpid);
+        uncertain = false;
       } catch (err) {
+        if (/^Proxmox task failed:/.test(err.message) || (err.statusCode >= 400 && err.statusCode < 500)) uncertain = false;
         throw new ProvisionError(502, `Proxmox could not enlarge the disk: ${err.message}`
           + (cpuMemChanged ? ' (the CPU/memory change was saved)' : ''));
       }
@@ -527,6 +628,7 @@ export async function resizeServer(req, row, { cores, memoryMb, diskGb, restart 
         windowsDisk = 'not-running';
       } else {
         try {
+          await verifyGuestIdentity(row);
           const r = await agentExec(path, [
             'powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
             '-EncodedCommand', Buffer.from(WIN_EXTEND_C, 'utf16le').toString('base64'),
@@ -540,7 +642,14 @@ export async function resizeServer(req, row, { cores, memoryMb, diskGb, restart 
 
     let restartTask = null;
     if (cpuMemChanged && running && restart && !container) {
+      await checkGuestNetwork(path, row);
+      await verifyGuestIdentity(row);
+      uncertain = true;
+      trackGuestOperation(row.vmid, guest.node, null);
       restartTask = await pve.post(`${path}/status/reboot`); // a Proxmox restart applies pending changes
+      trackGuestOperation(row.vmid, guest.node, restartTask ?? null);
+      await waitTask(guest.node, restartTask);
+      uncertain = false;
       invalidateGuestCache();
     }
     audit(req, row.vmid, 'server_resized', { before: cur, after: next, restart: !!restartTask });
@@ -551,8 +660,12 @@ export async function resizeServer(req, row, { cores, memoryMb, diskGb, restart 
       restartTask: typeof restartTask === 'string' ? restartTask : null,
       windowsDisk,
     };
+  } catch (err) {
+    if (/^Proxmox task failed:/.test(err.message) || (err.statusCode >= 400 && err.statusCode < 500)) uncertain = false;
+    throw err;
   } finally {
     resizing.delete(row.vmid);
+    if (!uncertain) releaseGuest();
   }
 }
 
@@ -560,36 +673,57 @@ export async function resizeServer(req, row, { cores, memoryMb, diskGb, restart 
 
 /** Destroys a customer-created server (must be stopped) and removes its record. */
 export async function deleteServer(req, row) {
-  const guests = await clusterGuests(true);
-  const guest = guests.get(row.vmid);
+  const release = beginGuestOperation(row.vmid);
+  let retain = false;
+  try {
+    const removeRow = () => db.prepare('DELETE FROM vms WHERE vmid = ? AND user_id = ? AND assignment_token = ?')
+      .run(row.vmid, row.user_id, row.assignment_token).changes > 0;
+    const current = db.prepare('SELECT v.*, u.deleting FROM vms v JOIN users u ON u.id = v.user_id WHERE v.vmid = ?').get(row.vmid);
+    if (!current || current.assignment_token !== row.assignment_token || current.lifecycle_id !== row.lifecycle_id || current.deleting) {
+      throw new ProvisionError(409, 'The server assignment or state has changed.');
+    }
+    if (!(await clusterGuests(true)).has(row.vmid)) {
+      // Clone never happened or VM already gone: just drop the record.
+      if (!removeRow()) throw new ProvisionError(409, 'The server assignment changed.');
+      audit(req, row.vmid, 'server_deleted');
+      return { removed: true };
+    }
+    const guest = await verifyGuestIdentity(row);
+    if (guest.status !== 'stopped') {
+      throw new ProvisionError(409, 'Shut down the server before deleting it');
+    }
 
-  if (!guest) {
-    // Clone never happened or VM already gone: just drop the record.
-    db.prepare('DELETE FROM vms WHERE vmid = ?').run(row.vmid);
-    audit(req, row.vmid, 'server_deleted');
-    return { removed: true };
-  }
-  if (guest.status !== 'stopped') {
-    throw new ProvisionError(409, 'Shut down the server before deleting it');
-  }
+    const path = guestPath(guest); // VM or container
+    db.prepare("UPDATE vms SET state = 'deleting' WHERE vmid = ? AND assignment_token = ?").run(row.vmid, row.assignment_token);
+    let upid;
+    retain = true;
+    try {
+      upid = await pve.del(path, { purge: 1, 'destroy-unreferenced-disks': 1 });
+      trackGuestOperation(row.vmid, guest.node, upid ?? null);
+    } catch (err) {
+      if (err.statusCode >= 400 && err.statusCode < 500) retain = false;
+      db.prepare("UPDATE vms SET state = 'failed', error = ? WHERE vmid = ? AND assignment_token = ?")
+        .run(String(err.message).slice(0, 500), row.vmid, row.assignment_token);
+      throw err;
+    }
+    audit(req, row.vmid, 'server_delete_started');
 
-  const path = guestPath(guest); // VM or container
-  const upid = await pve.del(path, { purge: 1, 'destroy-unreferenced-disks': 1 });
-  db.prepare("UPDATE vms SET state = 'deleting' WHERE vmid = ?").run(row.vmid);
-  audit(req, row.vmid, 'server_delete_started');
+    const actor = { account: { id: req.account.id }, ip: req.ip };
+    waitTask(guest.node, upid)
+      .then(async () => {
+        try {
+          if (!removeRow()) return;
+          audit(actor, row.vmid, 'server_deleted');
+          await forgetServerBackups(row, guest.node);
+        } finally { release(); }
+      })
+      .catch((err) => {
+        if (/^Proxmox task failed:/.test(err.message)) release();
+        db.prepare("UPDATE vms SET state = 'failed', error = ? WHERE vmid = ? AND assignment_token = ?")
+          .run(`Deleting failed: ${err.message}`.slice(0, 500), row.vmid, row.assignment_token);
+      })
+      .finally(invalidateGuestCache);
 
-  const actor = { account: { id: req.account.id }, ip: req.ip };
-  waitTask(guest.node, upid)
-    .then(async () => {
-      db.prepare('DELETE FROM vms WHERE vmid = ?').run(row.vmid);
-      audit(actor, row.vmid, 'server_deleted');
-      await forgetServerBackups(row.vmid, guest.node);
-    })
-    .catch((err) => {
-      db.prepare("UPDATE vms SET state = 'failed', error = ? WHERE vmid = ?")
-        .run(`Deleting failed: ${err.message}`.slice(0, 500), row.vmid);
-    })
-    .finally(invalidateGuestCache);
-
-  return { removed: false };
+    return { removed: false };
+  } finally { if (!retain) release(); }
 }

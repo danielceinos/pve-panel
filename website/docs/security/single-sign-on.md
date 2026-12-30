@@ -3,7 +3,7 @@ title: Single sign-on (OIDC)
 sidebar_position: 4
 ---
 
-Users can sign in with your identity provider (Microsoft Entra ID, Keycloak,
+Users can sign in with a compatible identity provider (Keycloak,
 Authentik, Google Workspace, Okta …) through OpenID Connect, in addition to or
 instead of passwords, separately for the customer panel and the admin interface.
 
@@ -24,11 +24,13 @@ OpenID Connect Core), using the OpenID-certified `openid-client` library:
 
 **Accounts:** after the first single sign-on, an account is linked to the
 provider's permanent user ID (issuer + `sub`), not to the email address. The first
-link happens only by an email the provider marks as **verified**, optionally only
+link normally happens only by an email the provider marks as **verified**, optionally only
 for `OIDC_ALLOWED_DOMAINS`. Unknown users are refused unless `OIDC_AUTO_CREATE=true`,
 which creates them as customers without rights (you then grant limits). The admin
 interface only accepts accounts that are administrators in the panel. The
 Customers tab shows linked accounts (SSO tag); **Sign-in** lets you unlink one.
+Setting `OIDC_REQUIRE_VERIFIED_EMAIL=false` removes the verification requirement
+for initial linking; an allowed domain does not restore that guarantee.
 
 **2FA:** if the provider confirms a multi-factor sign-in (`amr` claim), the panel's
 own 2FA step is skipped (`OIDC_TRUST_IDP_MFA`); otherwise users with panel 2FA
@@ -53,9 +55,11 @@ still enter their code.
 - **Keycloak / Authentik:** issuer is the realm URL (Keycloak:
   `https://host/realms/<realm>`). Both send `email_verified`; Keycloak supports PAR.
 - **Microsoft Entra ID:** issuer `https://login.microsoftonline.com/<tenant-id>/v2.0`.
-  Entra doesn't send `email_verified`: set `OIDC_REQUIRE_VERIFIED_EMAIL=false`
-  **together with** `OIDC_ALLOWED_DOMAINS` listing your own verified domains. Add
-  the optional `email` claim in the app registration's token configuration.
+  Entra may not send `email_verified`. Keep `OIDC_REQUIRE_VERIFIED_EMAIL=true`;
+  without a verified claim, first-time linking is refused. Do not weaken this
+  check to enable Entra: the first link matches by email, which can change, and
+  a domain allowlist does not prove that an identity owns that address. Use
+  local sign-in with 2FA or an identity provider that supplies a verified claim.
 - **Google:** issuer `https://accounts.google.com`; restrict with
   `OIDC_ALLOWED_DOMAINS` to your Workspace domain.
 

@@ -77,7 +77,7 @@ test('back up now: runs in the background, one at a time, within the limit', asy
   assert.equal(i.backups[0].id, j.volid);
   assert.equal(i.backups[0].kind, 'manual');
   assert.equal(i.backups[0].deletable, true);
-  assert.match(stack.mock.backups.get(j.volid).notes, /PVE Panel: web01 \(manual\)/);
+  assert.match(stack.mock.backups.get(j.volid).notes, /^PVE Panel backup [a-f0-9]{64}$/);
 
   // per-customer limit (admin): 1 → no room for another
   await admin.patch(`/api/admin/users/${lena.userId}`, { maxBackups: 1 });
@@ -90,35 +90,104 @@ test('back up now: runs in the background, one at a time, within the limit', asy
   assert.equal((await info()).max, 3, 'back to the default');
 });
 
-test('only own backups: other customers, older owners and provider backups', async () => {
-  // another customer can't even ask
+test('only verified backups of the current assignment are visible', async () => {
   assert.equal((await tom.get(`/api/vms/${vmid}/backups`)).status, 404);
-
   const assignedAt = Date.parse(dbh.prepare('SELECT assigned_at FROM vms WHERE vmid = ?').get(vmid).assigned_at) / 1000;
-  const older = providerBackup(vmid, assignedAt - 86_400);          // e.g. a previous server with this VM ID
-  const nightly = providerBackup(vmid, Math.floor(Date.now() / 1000) - 5); // a Proxmox backup job, after assignment
+  const older = providerBackup(vmid, assignedAt - 86_400);
+  const sameSecond = providerBackup(vmid, assignedAt);
+  const nightly = providerBackup(vmid, Math.floor(Date.now() / 1000) + 60);
   let i = await info();
-  assert.ok(!i.backups.some((b) => b.id === older), 'backups from before the server was hers are hidden');
-  const n = i.backups.find((b) => b.id === nightly);
-  assert.equal(n.kind, 'provider');
-  assert.equal(n.deletable, false);
-  const del = await lena.req('DELETE', `/api/vms/${vmid}/backups?id=${encodeURIComponent(nightly)}`);
-  assert.equal(del.status, 403);
-  assert.ok(stack.mock.backups.has(nightly));
-  assert.equal(i.used, 1, 'provider backups don\'t count against her limit');
-
-  // reassigned to tom: he sees nothing from before, she loses access
-  const own = i.backups.find((b) => b.kind === 'manual').id;
-  await admin.put(`/api/admin/vms/${vmid}`, { userId: tom.userId });
+  for (const id of [older, sameSecond, nightly]) {
+    assert.ok(!i.backups.some((b) => b.id === id));
+    assert.equal((await lena.req('DELETE', `/api/vms/${vmid}/backups?id=${encodeURIComponent(id)}`)).status, 404);
+  }
+  const own = i.backups[0].id;
+  const oldAssignment = dbh.prepare('SELECT assignment_token FROM vms WHERE vmid = ?').get(vmid).assignment_token;
+  // Move the guest out of its former customer's network before transferring it.
+  const guest = stack.mock.vms.get(vmid);
+  const originalNic = guest.cfg.net0;
+  const blocked = await admin.put(`/api/admin/vms/${vmid}`, { userId: tom.userId });
+  assert.equal(blocked.status, 409, blocked.text);
+  guest.cfg.net0 = originalNic.replace('bridge=cu0001', 'bridge=operator-isolated');
+  assert.equal((await admin.put(`/api/admin/vms/${vmid}`, { userId: tom.userId })).status, 200);
   assert.equal((await lena.get(`/api/vms/${vmid}/backups`)).status, 404);
-  const t = await info(tom);
-  assert.deepEqual(t.backups, [], JSON.stringify(t.backups));
-  // and back: her own panel backups are hers again, the provider's older ones are not
-  await admin.put(`/api/admin/vms/${vmid}`, { userId: lena.userId });
+  assert.deepEqual((await info(tom)).backups, []);
+  assert.equal((await admin.put(`/api/admin/vms/${vmid}`, { userId: lena.userId })).status, 200);
+  guest.cfg.net0 = originalNic;
+  // Resume the original managed lifecycle for the tests of creation and deletion.
+  dbh.prepare('UPDATE vms SET created_by_customer = 1 WHERE vmid = ?').run(vmid);
+  assert.notEqual(dbh.prepare('SELECT assignment_token FROM vms WHERE vmid = ?').get(vmid).assignment_token, oldAssignment);
   i = await info();
-  assert.deepEqual(i.backups.map((b) => b.id), [own]);
-  stack.mock.backups.delete(older);
-  stack.mock.backups.delete(nightly);
+  assert.deepEqual(i.backups, []);
+  assert.equal(i.job, null);
+  assert.ok(stack.mock.backups.has(own), 'previous assignment volume retained');
+  for (const id of [older, sameSecond, nightly]) stack.mock.backups.delete(id);
+  await backupNow();
+});
+
+test('a concurrent provider backup is not attributed to the panel job', async () => {
+  const r = await lena.post(`/api/vms/${vmid}/backups`);
+  assert.equal(r.status, 202, r.text);
+  const provider = providerBackup(vmid, Math.floor(Date.now() / 1000) + 3600);
+  const job = await jobDone(r.json.id - 1);
+  assert.equal(job.state, 'done', job.error);
+  assert.notEqual(job.volid, provider);
+  const list = (await info()).backups;
+  assert.ok(list.some((b) => b.id === job.volid));
+  assert.ok(!list.some((b) => b.id === provider));
+  assert.equal((await lena.req('DELETE', `/api/vms/${vmid}/backups?id=${encodeURIComponent(job.volid)}`)).status, 204);
+  stack.mock.backups.delete(provider);
+});
+
+test('missing notes or ambiguous task output is not attributed', async () => {
+  for (const option of ['omitNotes', 'extraArchive']) {
+    stack.mock.backupControl[option] = true;
+    const r = await lena.post(`/api/vms/${vmid}/backups`);
+    assert.equal(r.status, 202, r.text);
+    const j = await jobDone(r.json.id - 1);
+    assert.equal(j.state, 'failed');
+    assert.match(j.error, /verif|ambiguous/);
+    assert.equal((await info()).backups.length, 1);
+  }
+});
+
+test('volume provenance must still match and disabled backups cannot be accessed', async () => {
+  const id = (await info()).backups[0].id;
+  const volume = stack.mock.backups.get(id);
+  const original = { ...volume };
+  const copy = providerBackup(vmid, Math.floor(Date.now() / 1000) + 600);
+  stack.mock.backups.get(copy).notes = volume.notes;
+  assert.deepEqual((await info()).backups, [], 'copied markers are ambiguous');
+  stack.mock.backups.delete(copy);
+  volume.notes = 'provider';
+  assert.deepEqual((await info()).backups, [], 'changed notes are not trusted');
+  assert.equal((await lena.req('DELETE', `/api/vms/${vmid}/backups?id=${encodeURIComponent(id)}`)).status, 404);
+  Object.assign(volume, original, { ctime: original.ctime + 1 });
+  assert.deepEqual((await info()).backups, [], 'replacement metadata is not trusted');
+  Object.assign(volume, original);
+  assert.equal((await info()).backups[0].id, id);
+  await admin.patch(`/api/admin/users/${lena.userId}`, { maxBackups: 0 });
+  for (const [method, url] of [
+    ['get', `/api/vms/${vmid}/backups/files?id=${encodeURIComponent(id)}`],
+    ['get', `/api/vms/${vmid}/backups/download?id=${encodeURIComponent(id)}&path=${b64('/')}`],
+    ['del', `/api/vms/${vmid}/backups?id=${encodeURIComponent(id)}`],
+  ]) assert.equal((await lena[method](url)).status, 403);
+  await admin.patch(`/api/admin/users/${lena.userId}`, { maxBackups: null });
+  await admin.put('/api/admin/settings/backups', { enabled: false });
+  assert.equal((await lena.get(`/api/vms/${vmid}/backups/files?id=${encodeURIComponent(id)}`)).status, 403);
+  assert.equal((await lena.get(`/api/vms/${vmid}/backups/download?id=${encodeURIComponent(id)}&path=${b64('/')}`)).status, 403);
+  assert.equal((await lena.del(`/api/vms/${vmid}/backups?id=${encodeURIComponent(id)}`)).status, 403);
+  await admin.put('/api/admin/settings/backups', { enabled: true });
+  assert.equal((await info()).backups[0].id, id);
+});
+
+test('directory storage backups use the task archive path', async () => {
+  await admin.put('/api/admin/settings/backups', { storage: 'local' });
+  const id = await backupNow();
+  assert.match(id, /^local:backup\/vzdump-/);
+  assert.equal((await info()).backups[0].id, id);
+  assert.equal((await lena.del(`/api/vms/${vmid}/backups?id=${encodeURIComponent(id)}`)).status, 204);
+  await admin.put('/api/admin/settings/backups', { storage: 'pbs' });
 });
 
 test('browse and download files from a backup', async () => {
@@ -219,6 +288,16 @@ test('automatic backups keep only the newest ones', { timeout: 90_000 }, async (
   assert.ok((await info()).backups.some((b) => b.kind === 'manual'), 'manual backups are never rotated');
   assert.ok(second);
 
+  // A provider can replace a volume outside the panel. Rotation must not
+  // delete that replacement just because the old database row still exists.
+  await waitFor(async () => (await info()).job?.state === 'done', { what: 'the second rotation to finish' });
+  stack.mock.backups.get(second[0].id).notes = 'provider replacement';
+  await new Promise((res) => setTimeout(res, 1100));
+  due();
+  await waitFor(async () => { const s = await scheduled(); return s.length === 1 && s[0].id !== second[0].id ? s : null; },
+    { timeout: 30_000, what: 'the next automatic backup' });
+  assert.ok(stack.mock.backups.has(second[0].id), 'unverified replacement retained');
+
   assert.equal((await lena.put(`/api/vms/${vmid}/backups/schedule`, { frequency: 'off' })).json.schedule, null);
   assert.equal((await info()).schedule, null);
   await admin.put('/api/admin/settings/backups', { schedules: false });
@@ -240,13 +319,15 @@ test('setup check: backup storage and rights', async () => {
   stack.mock.perms['/pool/customers'] = pool;
 });
 
-test('deleting the server removes its panel backups', { timeout: 60_000 }, async () => {
-  const own = (await info()).backups.filter((b) => b.kind !== 'provider').map((b) => b.id);
+test('deleting the server retains backups without assignment context', { timeout: 60_000 }, async () => {
+  const own = (await info()).backups.map((b) => b.id);
+  const recorded = dbh.prepare('SELECT volid FROM backups WHERE vmid = ?').all(vmid).map((b) => b.volid).filter((id) => stack.mock.backups.has(id));
   assert.ok(own.length >= 1);
+  assert.ok(recorded.some((id) => !own.includes(id)), 'previous assignment records exist');
   await lena.post(`/api/vms/${vmid}/power/stop`);
   await waitFor(() => stack.mock.vms.get(vmid).status === 'stopped', { what: 'the server to stop' });
   const r = await lena.del(`/api/vms/${vmid}`);
   assert.equal(r.status, 202, r.text);
-  await waitFor(() => own.every((id) => !stack.mock.backups.has(id))
-    && dbh.prepare('SELECT COUNT(*) AS n FROM backups WHERE vmid = ?').get(vmid).n === 0, { timeout: 30_000, what: 'the backups to be removed' });
+  await waitFor(() => !stack.mock.vms.has(vmid), { timeout: 30_000, what: 'the server to be removed' });
+  assert.ok(recorded.every((id) => stack.mock.backups.has(id)), 'all assignments are retained for the provider');
 });

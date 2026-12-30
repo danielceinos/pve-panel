@@ -38,6 +38,14 @@ export async function startMockPve({ port = 0 } = {}) {
     [150, { vmid:150, node:'pve1', type:'qemu', name:'vpn-gw', status:'running', maxcpu:1, maxmem:2**29, maxdisk:8*2**30, cfg:{cores:1,memory:512,agent:'1'} }],
     [9001,{ vmid:9001,node:'pve1', type:'qemu', name:'ubuntu2404-cloud', status:'stopped', template:1, maxcpu:1, maxmem:2**30, maxdisk:4*2**30, cfg:{cores:1,memory:1024,ostype:'l26',scsi0:'VMStorage:base-9001-disk-0,size=3584M'} }],
   ]);
+  let identitySequence = 0;
+  const identity = () => {
+    let n = ++identitySequence;
+    let uid = '';
+    do { uid = 'abcdefghijklmnopqrstuvwxyz234567'[n % 32] + uid; n = Math.floor(n / 32); } while (n);
+    return { uid: uid.padStart(20, 'a'), rtime: Date.now() + identitySequence };
+  };
+  for (const vm of vms.values()) Object.assign(vm, identity());
   const tasks = new Map(); let seq = 0;
   const sdn = { zones: [], vnets: [], subnets: new Map(), pending: 0 };
   const started = new Map([[150, 0]]); const gwFiles = new Map(); const GW_PUB = 'Qm9ndXNHYXRld2F5UHVibGljS2V5MTIzNDU2Nzg5MDA='; const execs = new Map(); let pidSeq = 100;
@@ -62,12 +70,13 @@ export async function startMockPve({ port = 0 } = {}) {
     'VM.GuestAgent.Unrestricted', 'VM.Allocate', 'VM.Clone', 'VM.Config.CPU', 'VM.Config.Memory', 'VM.Config.Disk',
     'VM.Config.Cloudinit', 'VM.Config.Options', 'VM.Config.Network', 'VM.Backup', 'VM.Config.HWType', 'VM.Config.CDROM'];
   const perms = {
+    '/vms': ['VM.Audit'],
     '/pool/customers': [...VM_PRIVS], '/pool/templates': ['VM.Audit', 'VM.Clone'],
     '/vms/9000': ['VM.Audit', 'VM.Clone'], '/vms/9001': ['VM.Audit', 'VM.Clone'], '/vms/9100': ['VM.Audit', 'VM.Clone'],
     '/vms/150': ['VM.Audit', 'VM.GuestAgent.Unrestricted'],
     '/storage': ['Datastore.AllocateSpace', 'Datastore.Audit'],
     '/sdn': ['SDN.Audit', 'SDN.Allocate', 'SDN.Use'],
-    '/': ['Sys.Audit'],
+    '/': ['Sys.Audit'], '/nodes/pve1': ['Sys.Audit'],
   };
   // privileges on a path apply to everything below it ('/' only to itself here, like --propagate 0)
   // a VM inherits the rights of its pool (like Proxmox)
@@ -81,10 +90,11 @@ export async function startMockPve({ port = 0 } = {}) {
     }
     return out;
   };
-  const cluster = { firewall: { enable: 1 } };
+  const cluster = { firewall: { enable: 1 }, hostFirewall: { enable: 1 }, firewallService: { 'active-state': 'active', state: 'running' } };
   // ---- Simulated backup storage ("pbs" = Proxmox Backup Server, "local" = directory) ----
   // backups: volid -> { volid, storage, vmid, ctime, size, notes, protected, cfg, fwRules, fwOptions }
   const backups = new Map();
+  const backupControl = { omitNotes: false, extraArchive: false };
   let lastCtime = 0;
   const b64 = (s) => Buffer.from(s).toString('base64');
   const unb64 = (s) => Buffer.from(String(s ?? ''), 'base64').toString('utf8');
@@ -191,9 +201,11 @@ export async function startMockPve({ port = 0 } = {}) {
     if (req.headers.authorization !== 'PVEAPIToken=panel@pve!panel=x') return send(res, null, 401);
     // like Proxmox: the pool of a guest is only shown with Pool.Audit on that pool
     if (p === '/cluster/resources') return send(res, [...vms.values()].map(({cfg, pool, ...v}) => ({...v, ...(pool && 'Pool.Audit' in effective(`/pool/${pool}`) ? { pool } : {}), id:`${v.type}/${v.vmid}`, cpu:0.05, mem:v.maxmem/4, uptime: v.status==='running'?600:0})));
-    if (p === '/version') return send(res, { version: '9.0.6', release: '9.0', repoid: 'mock' });
+    if (p === '/version') return send(res, { version: '9.2.33', release: '9.2', repoid: 'mock' });
     if (p === '/access/permissions') { const path = u.searchParams.get('path') ?? '/'; return send(res, { [path]: effective(path) }); }
     if (p === '/cluster/firewall/options') { if (!('Sys.Audit' in effective('/'))) return send(res, null, 403, 'Permission check failed (/, Sys.Audit)'); return send(res, cluster.firewall); }
+    if (p === '/nodes/pve1/firewall/options') { if (!('Sys.Audit' in effective('/nodes/pve1'))) return send(res, null, 403); return send(res, cluster.hostFirewall); }
+    if (/^\/nodes\/pve1\/services\/(pve-firewall|proxmox-firewall)\/state$/.test(p)) { if (!('Sys.Audit' in effective('/nodes/pve1'))) return send(res, null, 403); return send(res, cluster.firewallService); }
     const sst = p.match(/^\/nodes\/[^/]+\/storage\/([^/]+)\/status$/);
     if (sst) { const st = storageStatus[decodeURIComponent(sst[1])]; return st ? send(res, { ...st, used: st.total - st.avail, enabled: 1 }) : send(res, null, 500, `storage '${sst[1]}' does not exist`); }
     if (p === '/__gw') return send(res, Object.fromEntries(gwFiles));
@@ -221,13 +233,20 @@ export async function startMockPve({ port = 0 } = {}) {
       if (!vm) return send(res, null, 500, `unable to find VM ${vmid}`);
       if (!['pbs', 'local'].includes(b.storage)) return send(res, null, 500, `storage '${b.storage}' does not exist`);
       log('VZDUMP', vmid, JSON.stringify(b));
-      return send(res, task('vzdump', vmid, 1200, () => {
+      const options = { ...backupControl };
+      backupControl.omitNotes = false; backupControl.extraArchive = false;
+      let upid;
+      upid = task('vzdump', vmid, 1200, () => {
         const ctime = Math.max(Math.floor(Date.now() / 1000), lastCtime + 1); lastCtime = ctime;
         const stamp = new Date(ctime * 1000).toISOString().replace(/\.\d+Z$/, 'Z');
         const volid = b.storage === 'pbs' ? `pbs:backup/vm/${vmid}/${stamp}` : `local:backup/vzdump-qemu-${vmid}-${stamp.replace(/[-:]/g, '_')}.vma.zst`;
-        backups.set(volid, { volid, storage: b.storage, vmid, ctime, size: 1_234_567_890, notes: String(b['notes-template'] ?? '').replace('{{guestname}}', vm.name),
+        backups.set(volid, { volid, storage: b.storage, vmid, ctime, size: 1_234_567_890, notes: options.omitNotes ? '' : String(b['notes-template'] ?? '').replace('{{guestname}}', vm.name),
           protected: 0, cfg: JSON.parse(JSON.stringify(vm.cfg)), fwRules: JSON.parse(JSON.stringify(vm.fwRules ?? [])), fwOptions: { ...(vm.fwOptions ?? {}) } });
-      }));
+        const target = b.storage === 'pbs' ? `vm/${vmid}/${stamp}` : `/var/lib/vz/dump/${volid.split('/').pop()}`;
+        tasks.get(upid).lines = [{ n: 1, t: `INFO: creating ${b.storage === 'pbs' ? 'Proxmox Backup Server' : 'vzdump'} archive '${target}'` }];
+        if (options.extraArchive) tasks.get(upid).lines.push({ n: 2, t: `INFO: creating Proxmox Backup Server archive 'vm/${vmid}/other'` });
+      });
+      return send(res, upid);
     }
     if (/^\/nodes\/[^/]+\/vzdump\/extractconfig$/.test(p)) {
       const bk = backups.get(u.searchParams.get('volume')); if (!bk) return send(res, null, 500, 'volume does not exist');
@@ -284,8 +303,8 @@ export async function startMockPve({ port = 0 } = {}) {
       const [storage, size] = String(b.rootfs).split(':');
       const net0 = /hwaddr=/.test(b.net0) ? b.net0 : b.net0.replace(/^(name=eth0,bridge=[^,]+)/, `$1,hwaddr=${newMac()}`);
       const cfg = { arch: 'amd64', ostype: 'debian', hostname: b.hostname, cores: Number(b.cores), memory: Number(b.memory), swap: Number(b.swap),
-        rootfs: `${storage}:vm-${vmid}-disk-0,size=${size}G`, net0, unprivileged: 1, ...(b.features ? { features: b.features } : {}) };
-      vms.set(vmid, { vmid, node: 'pve1', type: 'lxc', name: b.hostname, pool: b.pool, status: 'stopped', lock: 'create',
+        rootfs: `${storage}:vm-${vmid}-disk-0,size=${size}G`, net0, unprivileged: 1, description: b.description, ...(b.features ? { features: b.features } : {}) };
+      vms.set(vmid, { ...identity(), vmid, node: 'pve1', type: 'lxc', name: b.hostname, pool: b.pool, status: 'stopped', lock: 'create',
         maxcpu: Number(b.cores), maxmem: Number(b.memory) * 2 ** 20, maxdisk: Number(size) * 2 ** 30, cfg, ctPassword: b.password, ctKeys: b['ssh-public-keys'] });
       return send(res, task('vzcreate', vmid, 1500, () => { delete vms.get(vmid)?.lock; }));
     }
@@ -314,6 +333,10 @@ export async function startMockPve({ port = 0 } = {}) {
     const snd = p.match(/^\/cluster\/sdn\/vnets\/([^/]+)\/subnets\/(.+)$/);
     if (snd && req.method==='DELETE') { const id = decodeURIComponent(snd[2]); sdn.subnets.set(snd[1], (sdn.subnets.get(snd[1]) ?? []).filter(x=>x.subnet!==id)); log('SDN SUBNET DELETE', snd[1], id); sdn.pending++; return send(res,null); }
     if (p === '/cluster/sdn' && req.method==='PUT') { log('SDN APPLY pending', sdn.pending); sdn.pending=0; return send(res, task('reloadnetworkall', 0, 800)); }
+    const taskLog = p.match(/\/tasks\/(.+)\/log$/);
+    if (taskLog) { const x = tasks.get(decodeURIComponent(taskLog[1])); if (!x) return send(res, null, 404);
+      const start = Number(u.searchParams.get('start') || 0); const limit = Number(u.searchParams.get('limit') || 50);
+      return send(res, (x.lines ?? []).slice(start, start + limit)); }
     const t = p.match(/\/tasks\/(.+)\/status$/);
     if (t) { const x = tasks.get(decodeURIComponent(t[1])); if (!x) return send(res,null,404);
       if (Date.now() > x.done) { if (!x.fired) { x.fired=true; x.then(); } return send(res,{status:'stopped',exitstatus:x.exit||'OK'}); } return send(res,{status:'running'}); }
@@ -331,6 +354,7 @@ export async function startMockPve({ port = 0 } = {}) {
         vm.cfg.rootfs = vm.cfg.rootfs.replace(/size=[^,]+/, `size=${b.size}`); vm.maxdisk = parseInt(b.size) * 2 ** 30; return send(res, task('resize', vmid, 500)); }
       if (rest === '/config' && req.method === 'PUT') { const b = await body(req);
         if ('sockets' in b) return send(res, null, 400, 'property is not defined in schema and the schema does not allow additional properties: sockets');
+        if (b.delete) { for (const key of b.delete.split(',')) delete vm.cfg[key]; delete b.delete; }
         Object.assign(vm.cfg, b); if (b.cores) vm.maxcpu = Number(b.cores); if (b.memory) vm.maxmem = Number(b.memory) * 2 ** 20; log('CT CONFIG', vmid, JSON.stringify(b)); return send(res, null); }
       if (rest === '/status/current') return send(res, { status: vm.status, cpus: vm.maxcpu, uptime: 600, mem: vm.maxmem / 4, maxmem: vm.maxmem });
     }
@@ -339,11 +363,13 @@ export async function startMockPve({ port = 0 } = {}) {
       if (vm.status !== 'stopped') return send(res, null, 500, 'VM is running'); return send(res, task('qmdestroy', vmid, 1000, () => vms.delete(vmid))); }
     if (rest === '/clone' && req.method === 'POST') { const b = await body(req); log('CLONE', vmid, JSON.stringify(b));
       const id = Number(b.newid); if (vms.has(id)) return send(res,null,500,`VM ${id} already exists`);
-      vms.set(id, { origin: vmid, vmid:id, node:'pve1', type:'qemu', name:b.name, pool:b.pool, status:'stopped', lock:'clone', maxcpu:vm.maxcpu, maxmem:vm.maxmem, maxdisk:vm.maxdisk, cfg:{...vm.cfg, scsi0: vm.cfg.scsi0.replace(`base-${vmid}`, `vm-${id}`), net0: vm.cfg.net0 ? vm.cfg.net0.replace(/=[0-9A-Fa-f:]{17}/, '').replace(/^(\w+)/, `$1=${newMac()}`) : `virtio=${newMac()},bridge=vmbr0`} });
+      vms.set(id, { ...identity(), origin: vmid, vmid:id, node:'pve1', type:'qemu', name:b.name, pool:b.pool, status:'stopped', lock:'clone', maxcpu:vm.maxcpu, maxmem:vm.maxmem, maxdisk:vm.maxdisk, cfg:{...vm.cfg, scsi0: vm.cfg.scsi0.replace(`base-${vmid}`, `vm-${id}`), net0: vm.cfg.net0 ? vm.cfg.net0.replace(/=[0-9A-Fa-f:]{17}/, '').replace(/^(\w+)/, `$1=${newMac()}`) : `virtio=${newMac()},bridge=vmbr0`} });
+      vms.get(id).cfg.description = b.description;
       if (vms.get(id).cfg.net0 && !/=/.test(vms.get(id).cfg.net0.split(',')[0])) vms.get(id).cfg.net0 = withMac(vms.get(id).cfg.net0);
       return send(res, task('qmclone', vmid, 2500, () => { delete vms.get(id).lock; })); }
     if (rest === '/config' && req.method === 'GET') return send(res, vm.cfg);
     if (rest === '/config' && req.method === 'PUT') { const b = await body(req); if (b.net0) b.net0 = withMac(b.net0); log('CONFIG', vmid, JSON.stringify(b));
+      if (b.delete) { for (const key of b.delete.split(',')) delete vm.cfg[key]; delete b.delete; }
       const hot = vm.status === 'running';
       for (const k of ['cores', 'memory', 'sockets']) if (b[k] !== undefined && hot && String(vm.cfg[k] ?? '') !== String(b[k])) (vm.pending ??= {})[k] = b[k];
       Object.assign(vm.cfg, b);
@@ -362,8 +388,17 @@ export async function startMockPve({ port = 0 } = {}) {
     if (rest === '/status/current') return send(res, { status: vm.status, cpus: vm.maxcpu, uptime: 600, mem: vm.maxmem/4, maxmem: vm.maxmem, agent: 0 });
     if (rest.startsWith('/firewall')) { const b = req.method==='GET'||req.method==='DELETE' ? Object.fromEntries(u.searchParams) : await body(req);
       vm.fwRules ??= [];
-      if (rest === '/firewall/rules' && req.method === 'POST') vm.fwRules.splice(Number(b.pos ?? vm.fwRules.length), 0, b);
-      if (rest === '/firewall/rules' && req.method === 'GET') return send(res, vm.fwRules.map((r, i) => ({ ...r, pos: i })));
+      vm.fwSets ??= {};
+      const set = rest.match(/^\/firewall\/ipset\/([^/]+)$/);
+      const rulePos = rest.match(/^\/firewall\/rules\/(\d+)$/);
+      if (rest === '/firewall/ipset' && req.method === 'GET') return send(res, Object.keys(vm.fwSets).map((name) => ({ name })));
+      if (rest === '/firewall/ipset' && req.method === 'POST') { vm.fwSets[b.name] = []; return send(res, null); }
+      if (set && req.method === 'GET') return vm.fwSets[set[1]] ? send(res, vm.fwSets[set[1]]) : send(res, null, 404);
+      if (set && req.method === 'POST') { if (!vm.fwSets[set[1]]) return send(res, null, 404); vm.fwSets[set[1]].push(b); return send(res, null); }
+      if (set && req.method === 'DELETE') { delete vm.fwSets[set[1]]; return send(res, null); }
+      if (rulePos && req.method === 'DELETE') { vm.fwRules.splice(Number(rulePos[1]), 1); return send(res, null); }
+      if (rest === '/firewall/rules' && req.method === 'POST') vm.fwRules.unshift(b);
+      if (rest === '/firewall/rules' && req.method === 'GET') return send(res, vm.fwRules.map((r, i) => ({ ...r, ipversion: (r.source ?? r.dest ?? '').includes(':') ? 6 : 4, pos: i })));
       if (rest === '/firewall/options' && req.method === 'PUT') vm.fwOptions = { ...(vm.fwOptions ?? {}), ...b };
       if (rest === '/firewall/options' && req.method === 'GET') return send(res, vm.fwOptions ?? {});
       if (req.method !== 'GET') log('FW', vmid, req.method, rest, JSON.stringify(b)); return send(res, req.method==='GET' ? [] : null); }
@@ -453,7 +488,9 @@ export async function startMockPve({ port = 0 } = {}) {
     if (rest === '/agent/exec-status') { const e = execs.get(String(u.searchParams.get('pid'))); return send(res, Date.now()-e.at > 500 ? { exited: 1, exitcode: e.code, 'out-data': e.out, 'err-data': e.err } : { exited: 0 }); }
     if (rest === '/rrddata') return send(res, Array.from({length:5},(_,i)=>({time:i,cpu:0.1*i,mem:1e9,maxmem:4e9,netin:100,netout:50})));
     if (rest === '/snapshot' && req.method === 'POST') { const b = await body(req); const v = vms.get(vmid);
-      return send(res, task('qmsnapshot', vmid, 800, () => { (v.snaps ??= []).push({ name: b.snapname, description: b.description ?? '', snaptime: Math.floor(Date.now() / 1000), vmstate: b.vmstate ? 1 : 0 }); })); }
+      return send(res, task('qmsnapshot', vmid, 800, () => { (v.snaps ??= []).push({ name: b.snapname, description: b.description ?? '', snaptime: Math.floor(Date.now() / 1000), vmstate: b.vmstate ? 1 : 0, cfg: { ...v.cfg } }); })); }
+    const snapConfig = rest.match(/^\/snapshot\/([^/]+)\/config$/);
+    if (snapConfig && req.method === 'GET') { const snap = (vm.snaps ?? []).find((x) => x.name === decodeURIComponent(snapConfig[1])); return snap ? send(res, snap.cfg) : send(res, null, 404); }
     const snapRollback = rest.match(/^\/snapshot\/([^/]+)\/rollback$/);
     if (snapRollback && req.method === 'POST') { const v = vms.get(vmid); const name = decodeURIComponent(snapRollback[1]);
       if (!(v.snaps ?? []).some((s) => s.name === name)) return send(res, null, 500, `snapshot '${name}' does not exist`);
@@ -475,7 +512,7 @@ export async function startMockPve({ port = 0 } = {}) {
   return {
     url: `http://127.0.0.1:${actualPort}`,
     port: actualPort,
-    vms, sdn, gwFiles, destroyed, perms, cluster, storageStatus, backups, ctImages, ctCreates, guest, writes,
+    vms, identity, sdn, gwFiles, destroyed, perms, cluster, storageStatus, backups, backupControl, ctImages, ctCreates, guest, writes,
     /** GET a control endpoint, e.g. control('/__lose/104/1') */
     control: (p) => fetch(`http://127.0.0.1:${actualPort}/api2/json${p}`, {
       headers: { authorization: 'PVEAPIToken=panel@pve!panel=x' },

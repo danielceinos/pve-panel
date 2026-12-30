@@ -1,6 +1,7 @@
 import bcrypt from 'bcryptjs';
 import { db, audit } from '../db.js';
-import { pve, clusterGuests, locateGuest, locateTemplate, invalidateGuestCache, guestPath } from '../pve.js';
+import { pve, clusterGuests, locateTemplate, invalidateGuestCache, guestPath, guestIdentityMatches, verifyGuestIdentity, waitTask } from '../pve.js';
+import { assignGuest } from '../assignments.js';
 import { startCustomerDeletion, deletionPlan, destroyServer, isProtected } from '../cleanup.js';
 import { tailscaleOverview } from '../tailscale.js';
 import { SCHEMES, currentScheme, setScheme } from '../appearance.js';
@@ -19,11 +20,13 @@ import {
 } from '../mail.js';
 import { sendInvitation, unusablePassword, inviteState } from '../invite.js';
 import { usageOf } from '../provision.js';
-import { backupSettings, saveBackupSettings, backupStorages } from '../backups.js';
+import { backupSettings, saveBackupSettings, backupStorages, assertNoBackupRestore, beginGuestOperation, trackGuestOperation } from '../backups.js';
 import { containerImages, containerStorages, forgetImageCache } from '../containers.js';
-import { networkOf, allNetworks } from '../network.js';
+import { networkOf, allNetworks, checkGuestNetwork } from '../network.js';
 import { adminOverview, removeDevice, syncGateway } from '../vpn.js';
+import { listTokens, revokeToken, revokeAllTokens } from '../mcpTokens.js';
 import { config } from '../config.js';
+import { authEpoch, securityVersion, sessionIsValid } from '../sessions.js';
 
 const PASSWORD = { type: 'string', minLength: 12, maxLength: 200 };
 
@@ -45,6 +48,7 @@ export default async function adminRoutes(app) {
              u.totp_enabled AS totpEnabled, u.totp_required AS totpRequired,
              u.oidc_issuer AS ssoIssuer, u.oidc_subject IS NOT NULL AS ssoLinked,
              (SELECT COUNT(*) FROM passkeys p WHERE p.user_id = u.id) AS passkeyCount,
+             (SELECT COUNT(*) FROM mcp_tokens mt WHERE mt.user_id = u.id) AS mcpTokenCount,
              u.expiry_mode AS expiryMode, u.expiry_days AS expiryDays, u.expiry_date AS expiryDate,
              u.expiry_self_extend AS expirySelfExtend, u.max_backups AS maxBackups,
              u.password_set, u.invite_token_hash, u.invite_expires, u.invited_at,
@@ -94,6 +98,11 @@ export default async function adminRoutes(app) {
 
     // Invited users choose their own password through the link.
     const hash = invite ? unusablePassword() : await bcrypt.hash(password, 12);
+    const actor = db.prepare('SELECT is_admin, deleting, security_version FROM users WHERE id = ?').get(req.account.id);
+    if (!actor || !actor.is_admin || actor.deleting || actor.security_version !== req.user.sv
+        || !sessionIsValid(req.sessionId, req.account.id, 'admin', req.user.sv)) {
+      return reply.code(401).send({ error: 'Sign in to continue' });
+    }
     const { lastInsertRowid } = db.prepare(
       'INSERT INTO users (email, password_hash, is_admin, totp_required, password_set) VALUES (?, ?, ?, ?, ?)',
     ).run(clean, hash, isAdmin ? 1 : 0, requireTotp ? 1 : 0, invite ? 0 : 1);
@@ -195,13 +204,20 @@ export default async function adminRoutes(app) {
       return badRequest(reply, "You can't remove your own admin rights");
     }
     if (password) {
+      const epoch = authEpoch();
       const hash = await bcrypt.hash(password, 12);
-      db.prepare(`UPDATE users SET password_hash = ?, password_set = 1, invite_token_hash = NULL, invite_expires = NULL
+      if (epoch !== authEpoch() || securityVersion(req.account.id) !== req.user.sv
+          || !sessionIsValid(req.sessionId, req.account.id, 'admin', req.user.sv)) {
+        return reply.code(401).send({ error: 'Sign in to continue' });
+      }
+      db.prepare(`UPDATE users SET password_hash = ?, password_set = 1, invite_token_hash = NULL, invite_expires = NULL,
+                   security_version = security_version + 1
                   WHERE id = ?`).run(hash, id);
       audit(req, null, 'admin_password_reset', { email: user.email });
     }
     if (typeof isAdmin === 'boolean') {
-      db.prepare('UPDATE users SET is_admin = ? WHERE id = ?').run(isAdmin ? 1 : 0, id);
+      db.prepare(`UPDATE users SET is_admin = ?, security_version = security_version + (is_admin != ?) WHERE id = ?`)
+        .run(isAdmin ? 1 : 0, isAdmin ? 1 : 0, id);
       audit(req, null, isAdmin ? 'admin_grant' : 'admin_revoke', { email: user.email });
     }
     if ('maxBackups' in req.body) {
@@ -209,7 +225,9 @@ export default async function adminRoutes(app) {
       audit(req, null, 'admin_backup_limit', { email: user.email, maxBackups: req.body.maxBackups });
     }
     if (typeof req.body.totpRequired === 'boolean') {
-      db.prepare('UPDATE users SET totp_required = ? WHERE id = ?').run(req.body.totpRequired ? 1 : 0, id);
+      const required = req.body.totpRequired ? 1 : 0;
+      db.prepare(`UPDATE users SET totp_required = ?, security_version = security_version + (totp_required != ?) WHERE id = ?`)
+        .run(required, required, id);
       audit(req, null, req.body.totpRequired ? 'admin_twofa_require' : 'admin_twofa_unrequire', { email: user.email });
     }
     if ('expiryMode' in req.body || 'expirySelfExtend' in req.body) {
@@ -227,12 +245,13 @@ export default async function adminRoutes(app) {
       audit(req, null, 'admin_expiry_rule', { email: user.email, mode: mode ?? 'none', days: req.body.expiryDays, date: req.body.expiryDate });
     }
     if (req.body.removePasskeys) {
-      const n = deleteAllPasskeys(id);   // lost device: the user signs in another way and adds new ones
+      const n = deleteAllPasskeys(id);
       audit(req, null, 'admin_passkeys_removed', { email: user.email, count: n });
     }
     if (req.body.unlinkSso) {
       // The next single sign-on links again by verified email (or is refused).
-      db.prepare('UPDATE users SET oidc_issuer = NULL, oidc_subject = NULL WHERE id = ?').run(id);
+      db.prepare(`UPDATE users SET oidc_issuer = NULL, oidc_subject = NULL,
+                  security_version = security_version + (oidc_issuer IS NOT NULL OR oidc_subject IS NOT NULL) WHERE id = ?`).run(id);
       audit(req, null, 'admin_sso_unlink', { email: user.email });
     }
     if (req.body.resetTotp) {
@@ -276,6 +295,47 @@ export default async function adminRoutes(app) {
     return reply.code(202).send({ started: true });
   });
 
+  // Browser requests to these sensitive routes must come from the admin origin.
+  // Non-browser API clients may omit Origin; admin authentication still applies.
+  async function requireAdminOrigin(req, reply) {
+    if (req.headers.origin && req.headers.origin !== new URL(`${req.protocol}://${req.host}`).origin) {
+      return reply.code(403).send({ error: 'Request must come from the admin origin' });
+    }
+  }
+
+  // ---- MCP tokens (per user) ---------------------------------------------
+  // Admin-origin routes only (the preHandler above requires an admin session).
+  app.get('/api/admin/users/:id/mcp-tokens', { preHandler: requireAdminOrigin }, async (req, reply) => {
+    const id = Number(req.params.id);
+    const user = db.prepare('SELECT id, email FROM users WHERE id = ?').get(id);
+    if (!user) return reply.code(404).send({ error: 'User not found' });
+    return reply.header('Cache-Control', 'no-store').send({ tokens: listTokens(id) });
+  });
+
+  app.delete('/api/admin/users/:id/mcp-tokens/:tokenId', { preHandler: requireAdminOrigin }, async (req, reply) => {
+    const id = Number(req.params.id);
+    const tokenId = Number(req.params.tokenId);
+    const user = db.prepare('SELECT id, email FROM users WHERE id = ?').get(id);
+    if (!user) return reply.code(404).send({ error: 'User not found' });
+    const removed = Number.isInteger(tokenId) ? revokeToken(id, tokenId) : null;
+    if (!removed) return reply.code(404).send({ error: 'Token not found' });
+    audit(req, null, 'admin_mcp_token_revoked', {
+      email: user.email, tokenId: removed.id, name: removed.name, prefix: removed.prefix, scope: removed.scope,
+    });
+    return reply.code(204).send();
+  });
+
+  app.delete('/api/admin/users/:id/mcp-tokens', { preHandler: requireAdminOrigin }, async (req, reply) => {
+    const id = Number(req.params.id);
+    const user = db.prepare('SELECT id, email FROM users WHERE id = ?').get(id);
+    if (!user) return reply.code(404).send({ error: 'User not found' });
+    const removed = revokeAllTokens(id);
+    if (removed.length) {
+      audit(req, null, 'admin_mcp_tokens_revoked', { email: user.email, reason: 'admin_revoke_all', count: removed.length });
+    }
+    return { revoked: removed.length };
+  });
+
   // ---- Server assignments ---------------------------------------------
 
   // Every guest in the cluster, with its current owner (if any)
@@ -294,6 +354,7 @@ export default async function adminRoutes(app) {
           vmid: Number(g.vmid), name: g.name ?? '', node: g.node, type: g.type, status: g.status,
           userId: o?.user_id ?? null, owner: o?.email ?? null, label: o?.label ?? null,
           state: o?.state ?? null, createdByCustomer: !!o?.created_by_customer,
+          identityVerified: !!o && guestIdentityMatches(o, g),
           expiry: o ? expiryInfo(o, expSettings) : null, expiryManual: !!o?.expiry_manual,
         };
       });
@@ -319,22 +380,8 @@ export default async function adminRoutes(app) {
     },
   }, async (req, reply) => {
     const vmid = Number(req.params.vmid);
-    const user = db.prepare('SELECT id, email FROM users WHERE id = ?').get(req.body.userId);
-    if (!user) return badRequest(reply, 'That customer no longer exists');
-    const guest = await locateGuest(vmid);
     const label = req.body.label?.trim() || null;
-    const previous = db.prepare('SELECT user_id FROM vms WHERE vmid = ?').get(vmid);
-    db.prepare(`
-      INSERT INTO vms (vmid, user_id, type, label) VALUES (?, ?, ?, ?)
-      ON CONFLICT(vmid) DO UPDATE SET user_id = excluded.user_id, type = excluded.type, label = excluded.label
-    `).run(vmid, user.id, guest.type, label);
-    invalidateGuestCache();
-    const renamedOnly = previous?.user_id === user.id;
-    if (!renamedOnly) {
-      db.prepare(`UPDATE vms SET expires_at = NULL, expiry_set_at = NULL, expiry_manual = 0, expired_at = NULL,
-                  expiry_notified = NULL, self_extended = 0 WHERE vmid = ?`).run(vmid);
-      applyCustomerRule(user.id);       // e.g. the customer's fixed end date
-    }
+    const { guest, user, renamedOnly } = await assignGuest(vmid, req.body.userId, label);
     audit(req, vmid, renamedOnly ? 'admin_vm_rename' : 'admin_vm_assign', { email: user.email, label });
     return { vmid, userId: user.id, owner: user.email, label, type: guest.type };
   });
@@ -453,7 +500,7 @@ export default async function adminRoutes(app) {
       err.statusCode = 404;
       throw err;
     }
-    const guest = await locateGuest(vmid);
+    const guest = await verifyGuestIdentity(row);
     if (isProtected(vmid, guest)) {
       const err = new Error('This server is protected');
       err.statusCode = 403;
@@ -469,7 +516,22 @@ export default async function adminRoutes(app) {
       return reply.code(400).send({ error: `Unsupported action "${action}"` });
     }
     if (row.state !== 'ready') return reply.code(409).send({ error: 'Wait until the current operation has finished' });
-    const upid = await pve.post(`${guestPath(guest)}/status/${action}`);
+    const release = beginGuestOperation(guest.vmid);
+    let upid;
+    let submitted = false;
+    try {
+      if (['start', 'reboot'].includes(action)) await checkGuestNetwork(guestPath(guest), row);
+      const current = await verifyGuestIdentity(row);
+      if (current.node !== guest.node) return reply.code(409).send({ error: 'Server moved. Try again.' });
+      submitted = true;
+      upid = await pve.post(`${guestPath(current)}/status/${action}`);
+      trackGuestOperation(guest.vmid, guest.node, upid ?? null);
+      await waitTask(guest.node, upid);
+      release();
+    } catch (err) {
+      if ((err.statusCode >= 400 && err.statusCode < 500) || /^Proxmox task failed:/.test(err.message)) release();
+      throw err;
+    } finally { if (!submitted) release(); }
     invalidateGuestCache();
     audit(req, guest.vmid, `admin_power_${action}`);
     return { task: typeof upid === 'string' && upid.startsWith('UPID:') ? upid : null };
@@ -481,10 +543,11 @@ export default async function adminRoutes(app) {
     if (row.state === 'creating' || row.state === 'deleting') {
       return reply.code(409).send({ error: 'Wait until the current operation has finished' });
     }
+    assertNoBackupRestore(guest.vmid);
     const actor = { account: { id: req.account.id }, ip: req.ip };
-    destroyServer(actor, guest.vmid).catch((err) => {
-      db.prepare("UPDATE vms SET state = 'failed', error = ? WHERE vmid = ?")
-        .run(`Deleting failed: ${err.message}`.slice(0, 500), guest.vmid);
+    destroyServer(actor, guest.vmid, row).catch((err) => {
+      db.prepare("UPDATE vms SET state = 'failed', error = ? WHERE vmid = ? AND user_id = ? AND guest_uid IS ? AND guest_rtime IS ? AND assignment_token IS ?")
+        .run(`Deleting failed: ${err.message}`.slice(0, 500), guest.vmid, row.user_id, row.guest_uid, row.guest_rtime, row.assignment_token);
     });
     return reply.code(202).send({ started: true });
   });
@@ -500,7 +563,14 @@ export default async function adminRoutes(app) {
 
   app.delete('/api/admin/vms/:vmid', async (req, reply) => {
     const vmid = Number(req.params.vmid);
-    db.prepare('DELETE FROM vms WHERE vmid = ?').run(vmid);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      assertNoBackupRestore(vmid);
+      const row = db.prepare('SELECT state FROM vms WHERE vmid = ?').get(vmid);
+      if (row && row.state !== 'ready' && row.state !== 'failed') throw Object.assign(new Error('Wait until the current operation has finished'), { statusCode: 409 });
+      db.prepare('DELETE FROM vms WHERE vmid = ?').run(vmid);
+      db.exec('COMMIT');
+    } catch (err) { db.exec('ROLLBACK'); throw err; }
     audit(req, vmid, 'admin_vm_unassign');
     return reply.code(204).send();
   });

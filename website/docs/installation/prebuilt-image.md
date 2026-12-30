@@ -40,6 +40,12 @@ and signed build provenance. Pull requests only build (as a test).
    redeploy the project; `pull_policy: always` fetches the new image. With a
    pinned release, change the version at the end of `PANEL_IMAGE` first.
 
+   The deployment Compose files publish the customer panel on `127.0.0.1:3000`
+   only. For direct LAN access set `PANEL_BIND` to the host's LAN address (or
+   `0.0.0.0` behind a firewall), or keep it loopback and use a private reverse
+   proxy whose connecting address seen inside the container is listed in `TRUSTED_PROXIES` (see
+   [HTTPS and reverse proxy](reverse-proxy.md)).
+
 **With Portainer:** use `deploy/docker-compose.portainer.yml` instead (Stacks, Add
 stack, Web editor) and enter your settings under **Environment variables**, or
 load your `.env` there. Portainer uses those variables only to fill in `${...}`

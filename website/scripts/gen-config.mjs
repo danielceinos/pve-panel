@@ -13,7 +13,7 @@ const lines = fs.readFileSync(envFile, 'utf8').split(/\r?\n/);
 // Topic of a setting, by its name (independent of the order in example.env)
 const TOPICS = [
   ['Proxmox connection', /^PVE_/],
-  ['Panel, ports and security', /^(PORT|HOST|ADMIN_PORT|ADMIN_HOST|JWT_SECRET|COOKIE_SECURE|DB_PATH|PANEL_PUBLIC_URL|ADMIN_PUBLIC_URL|INITIAL_ADMIN_)/],
+  ['Panel, ports and security', /^(PORT|HOST|ADMIN_PORT|ADMIN_HOST|JWT_SECRET|COOKIE_SECURE|TRUSTED_PROXIES|ADMIN_TRUSTED_PROXIES|DB_PATH|PANEL_PUBLIC_URL|ADMIN_PUBLIC_URL|INITIAL_ADMIN_)/],
   ['Sign-in: passwords, passkeys and single sign-on', /^(PASSWORD_LOGIN_|OIDC_|PASSKEYS_)/],
   ['Customer networks', /^(CUSTOMER_|SDN_)/],
   ['WireGuard VPN', /^VPN_/],
@@ -23,7 +23,7 @@ const TOPICS = [
   ['Limits', /^MAX_/],
   ['Branding and versions', /^(PANEL_NAME|BRANDING_DIR|SHOW_VERSION_TO_CUSTOMERS|UPDATE_CHECK)/],
   ['Server expiry', /^EXPIRY_/],
-  ['Docker', /^(PANEL_IMAGE|PANEL_DOMAIN)/],
+  ['Docker', /^(PANEL_IMAGE|PANEL_DOMAIN|PANEL_BIND|PANEL_PROXY_)/],
 ];
 const topicOf = (key) => TOPICS.find(([, re]) => re.test(key))?.[0] ?? 'Other';
 

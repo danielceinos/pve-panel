@@ -8,14 +8,20 @@
 
 import bcrypt from 'bcryptjs';
 import { db, audit } from '../db.js';
+import { config } from '../config.js';
 import { versionInfo } from '../version.js';
 import {
-  authenticateToken, createToken, listTokens, revokeToken,
+  authenticateToken, createToken, listTokens, revokeToken, tokenRevocationGeneration,
 } from '../mcpTokens.js';
+import { sessionIsValid } from '../sessions.js';
 
-const RECENT_SIGN_IN_S = 15 * 60;
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const LATEST_PROTOCOL = PROTOCOL_VERSIONS[0];
+
+// This allowlist is the authorization policy, not the client-facing hints.
+// New tools are write-scoped until explicitly reviewed and added here.
+const READ_TOOLS = new Set(['list_servers', 'get_server', 'get_account', 'list_templates',
+  'list_snapshots', 'list_backups', 'get_task']);
 
 const VMID = { type: 'integer', minimum: 100, description: 'Server ID (VMID)' };
 const SNAPSHOT_NAME = { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_-]{1,39}$' };
@@ -52,23 +58,27 @@ function withDefined(obj, keys) {
 
 /** Calls the panel's own customer API as the token's user. */
 async function panelApi(req, app, method, url, payload) {
-  const token = app.jwt.sign({ sub: req.account.id, scope: 'customer' }, { expiresIn: '60s' });
-  const res = await app.inject({
-    method,
-    url,
-    payload,
-    headers: { authorization: `Bearer ${token}` },
-    remoteAddress: req.ip,
-  });
-  let data = null;
-  if (res.body) {
-    try { data = JSON.parse(res.body); } catch { data = res.body; }
+  const internal = app.createInternalSession(req.account.id, { method, url });
+  try {
+    const res = await app.inject({
+      method,
+      url,
+      payload,
+      headers: { authorization: `Bearer ${internal.token}` },
+      remoteAddress: req.ip,
+    });
+    let data = null;
+    if (res.body) {
+      try { data = JSON.parse(res.body); } catch { data = res.body; }
+    }
+    if (res.statusCode >= 400) {
+      const message = data?.error || (typeof data === 'string' && data) || `Request failed (${res.statusCode})`;
+      throw new Error(message);
+    }
+    return data;
+  } finally {
+    internal.end();
   }
-  if (res.statusCode >= 400) {
-    const message = data?.error || (typeof data === 'string' && data) || `Request failed (${res.statusCode})`;
-    throw new Error(message);
-  }
-  return data;
 }
 
 const TOOLS = [
@@ -342,6 +352,7 @@ const TOOLS = [
   },
 ].map((tool) => ({
   ...tool,
+  scope: READ_TOOLS.has(tool.name) ? 'read' : 'write',
   public: {
     name: tool.name,
     description: tool.description,
@@ -351,6 +362,15 @@ const TOOLS = [
 }));
 
 const toolByName = new Map(TOOLS.map((t) => [t.name, t]));
+
+function canUseTool(token, tool) {
+  return tool.scope !== 'write' || token?.scope === 'write';
+}
+
+function tokenAudit(req) {
+  const token = req.mcpToken;
+  return token ? { tokenId: token.id, tokenName: token.name, tokenPrefix: token.prefix, tokenScope: token.scope } : {};
+}
 
 function rpcResult(id, result) {
   return { jsonrpc: '2.0', id, result };
@@ -391,22 +411,34 @@ async function handleMessage(message, ctx) {
     case 'ping':
       return rpcResult(id, {});
     case 'tools/list':
-      return rpcResult(id, { tools: TOOLS.map((t) => t.public) });
+      return rpcResult(id, {
+        tools: TOOLS.filter((t) => canUseTool(ctx.req.mcpToken, t)).map((t) => t.public),
+      });
     case 'tools/call': {
       const name = message.params?.name;
       const tool = typeof name === 'string' ? toolByName.get(name) : null;
       if (!tool) return rpcError(id, -32602, `Unknown tool: ${name ?? ''}`);
+      if (!canUseTool(ctx.req.mcpToken, tool)) {
+        audit(ctx.req, Number.isInteger(message.params?.arguments?.vmid) ? message.params.arguments.vmid : null,
+          'mcp_tool_denied', { tool: tool.name, ...tokenAudit(ctx.req) });
+        return rpcResult(id, {
+          content: [{ type: 'text', text: `This token is read-only; ${tool.name} needs a write token.` }],
+          isError: true,
+        });
+      }
       try {
         const args = toolArguments(message.params?.arguments);
         const result = await tool.run(ctx, args);
         let auditVmid = null;
         if (Number.isInteger(args?.vmid)) auditVmid = args.vmid;
         else if (Number.isInteger(result?.vmid)) auditVmid = result.vmid;
-        audit(ctx.req, auditVmid, 'mcp_tool_call', { tool: tool.name });
+        audit(ctx.req, auditVmid, 'mcp_tool_call', { tool: tool.name, ...tokenAudit(ctx.req) });
         return rpcResult(id, {
           content: [{ type: 'text', text: JSON.stringify(result ?? null, null, 2) }],
         });
       } catch (err) {
+        audit(ctx.req, Number.isInteger(message.params?.arguments?.vmid) ? message.params.arguments.vmid : null,
+          'mcp_tool_failed', { tool: tool.name, ...tokenAudit(ctx.req) });
         return rpcResult(id, {
           content: [{ type: 'text', text: err?.message ?? String(err) }],
           isError: true,
@@ -419,11 +451,25 @@ async function handleMessage(message, ctx) {
 }
 
 export default async function mcpRoutes(app) {
+  if (!config.mcp.enabled) {
+    const disabled = async (req, reply) => reply
+      .header('Cache-Control', 'no-store')
+      .code(404)
+      .send({ error: 'MCP access is disabled' });
+    app.get('/api/account/mcp-tokens', disabled);
+    app.post('/api/account/mcp-tokens', disabled);
+    app.delete('/api/account/mcp-tokens/:id', disabled);
+    app.get('/mcp', disabled);
+    app.post('/mcp', disabled);
+    app.delete('/mcp', disabled);
+    return;
+  }
+
   // ---- Tokens managed from the account page (session auth) ---------------------
 
   app.get('/api/account/mcp-tokens', { preHandler: app.authenticate }, async (req, reply) => {
     reply.header('Cache-Control', 'no-store');
-    return { tokens: listTokens(req.account.id) };
+    return { tokens: listTokens(req.account.id), maxDays: config.mcp.tokenTtlDays };
   });
 
   app.post('/api/account/mcp-tokens', {
@@ -437,23 +483,39 @@ export default async function mcpRoutes(app) {
         properties: {
           name: { type: 'string', minLength: 1, maxLength: 60 },
           password: { type: 'string', maxLength: 200 },
+          scope: { type: 'string', enum: ['read', 'write'] },
+          expiresInDays: { type: 'integer', minimum: 1, maximum: config.mcp.tokenTtlDays },
         },
       },
     },
   }, async (req, reply) => {
-    const recent = req.user.iat && Date.now() / 1000 - req.user.iat < RECENT_SIGN_IN_S;
-    if (!recent) {
-      const ok = req.body.password
-        && await bcrypt.compare(req.body.password, db.prepare('SELECT password_hash FROM users WHERE id = ?').get(req.account.id).password_hash);
-      if (!ok) {
-        return reply.code(403).send({
-          error: req.body.password ? 'The password is not correct' : 'Confirm with your password to create a token',
-          needPassword: true,
-        });
-      }
+    // Token creation always needs the password: a recent session cookie alone
+    // is not a fresh authentication factor.
+    const row = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(req.account.id);
+    const generation = tokenRevocationGeneration(req.account.id);
+    const ok = req.body.password && row
+      && await bcrypt.compare(req.body.password, row.password_hash);
+    if (!ok) {
+      return reply.code(403).send({
+        error: req.body.password ? 'The password is not correct' : 'Confirm with your password to create a token',
+        needPassword: true,
+      });
     }
-    const created = createToken(req.account.id, req.body.name);
-    audit(req, null, 'mcp_token_created', { name: created.name, prefix: created.prefix });
+    // A reset may complete while bcrypt is running. Do not mint a token from
+    // an account state that changed during confirmation.
+    if (!sessionIsValid(req.sessionId, req.account.id, 'customer', req.user.sv)
+      || generation !== tokenRevocationGeneration(req.account.id)) {
+      return reply.code(403).send({ error: 'Account security changed. Sign in again.' });
+    }
+    const created = createToken(req.account.id, req.body.name, {
+      scope: req.body.scope ?? 'read',
+      expiresInDays: req.body.expiresInDays,
+      securityVersion: req.user.sv,
+      sessionId: req.sessionId,
+    });
+    audit(req, null, 'mcp_token_created', {
+      tokenId: created.id, name: created.name, prefix: created.prefix, scope: created.scope, expiresAt: created.expiresAt,
+    });
     return reply.header('Cache-Control', 'no-store').code(201).send(created);
   });
 
@@ -461,7 +523,9 @@ export default async function mcpRoutes(app) {
     const id = Number(req.params.id);
     const removed = Number.isInteger(id) ? revokeToken(req.account.id, id) : null;
     if (!removed) return reply.code(404).send({ error: 'Token not found' });
-    audit(req, null, 'mcp_token_revoked', { name: removed.name, prefix: removed.prefix });
+    audit(req, null, 'mcp_token_revoked', {
+      tokenId: removed.id, name: removed.name, prefix: removed.prefix, scope: removed.scope,
+    });
     return reply.code(204).send();
   });
 
@@ -475,18 +539,30 @@ export default async function mcpRoutes(app) {
   app.post('/mcp', {
     config: { rateLimit: { max: 120, timeWindow: '1 minute' } },
   }, async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
     const auth = /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? '')?.[1]?.trim();
     const resolved = authenticateToken(auth);
     if (!resolved) {
       return reply.code(401).header('WWW-Authenticate', 'Bearer').send({ error: 'Unauthorized' });
     }
     req.account = resolved.account;
+    req.mcpToken = resolved.token;
 
     const body = req.body;
     if (Array.isArray(body)) {
       if (!body.length) return reply.code(400).send(rpcError(null, -32600, 'Invalid Request'));
+      if (body.length > config.mcp.maxBatch) {
+        return reply.code(400).send(rpcError(null, -32600, `Batch too large (max ${config.mcp.maxBatch} messages)`));
+      }
       const responses = [];
       for (const message of body) {
+        // A previous message can await I/O while another request revokes the token.
+        const current = authenticateToken(auth);
+        if (!current || current.token.id !== resolved.token.id) {
+          return reply.code(401).header('WWW-Authenticate', 'Bearer').send({ error: 'Unauthorized' });
+        }
+        req.account = current.account;
+        req.mcpToken = current.token;
         const response = await handleMessage(message, { req, app });
         if (response) responses.push(response);
       }

@@ -1,6 +1,6 @@
 // Usage: npm run vm:assign -- <vmid> <email> ["Display name"]
 import { db } from '../src/db.js';
-import { locateGuest } from '../src/pve.js';
+import { assignGuest } from '../src/assignments.js';
 
 const [vmidArg, email, label] = process.argv.slice(2);
 const vmid = Number(vmidArg);
@@ -16,10 +16,10 @@ if (!user) {
   process.exit(1);
 }
 
-const guest = await locateGuest(vmid); // also confirms the guest exists
-db.prepare(`
-  INSERT INTO vms (vmid, user_id, type, label) VALUES (?, ?, ?, ?)
-  ON CONFLICT(vmid) DO UPDATE SET user_id = excluded.user_id, type = excluded.type, label = excluded.label
-`).run(vmid, user.id, guest.type, label ?? null);
-
-console.log(`Assigned ${guest.type} ${vmid} (${guest.name}, node ${guest.node}) to ${email}`);
+try {
+  const { guest } = await assignGuest(vmid, user.id, label ?? null);
+  console.log(`Assigned ${guest.type} ${vmid} (${guest.name}, node ${guest.node}) to ${email}`);
+} catch (err) {
+  console.error(err.message);
+  process.exitCode = 1;
+}

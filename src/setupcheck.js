@@ -13,8 +13,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { db } from './db.js';
 import { config } from './config.js';
-import { pve, probe, clusterGuests, guestPath, bootDiskKey, diskSizeGb } from './pve.js';
-import { allNetworks } from './network.js';
+import { weakJwtSecretReason } from './jwt-secret.js';
+import { pve, probe, clusterGuests, guestPath, guestIdentityMatches, bootDiskKey, diskSizeGb } from './pve.js';
+import { allNetworks, networkOf, verifyIsolation } from './network.js';
 import { adminOverview } from './vpn.js';
 import { updatesEnabled } from './winupdate.js';
 import { versionInfo, updateStatus } from './version.js';
@@ -95,10 +96,10 @@ const isForbidden = (err) => err?.statusCode === 403;
 function aclFix(p, missing, role = 'PanelCustomer') {
   return {
     text: `Add the missing privileges to the role ${tokenUser()} has on ${p} (here called ${role}), or give it that role `
-      + 'on the path. If the API token has privilege separation, use --tokens with the token ID instead of --users.',
+      + 'on the path. For a token with privilege separation, the user and token both need the grant.',
     commands: [
       `pveum role modify ${role} --append 1 --privs "${missing.join(' ')}"`,
-      `pveum acl modify ${p} --users ${tokenUser()} --roles ${role}`,
+      `pveum acl modify ${p} --users ${tokenUser()} --roles ${role}${p === '/' || p.startsWith('/nodes/') ? ' --propagate 0' : ''}`,
     ],
   };
 }
@@ -113,6 +114,11 @@ async function checkProxmox(c, ctx) {
         'Proxmox answered 401: the token ID or secret is wrong, the token was deleted or has expired.', {
           text: 'Check PVE_TOKEN_ID (user@realm!tokenname) and PVE_TOKEN_SECRET, or create a new token and restart the panel.',
           commands: [`pveum user token add ${tokenUser()} panel --privsep 0`],
+        });
+    } else if (r.status >= 300 && r.status < 400) {
+      c.add('proxmox', 'pve:reach', 'error', 'Proxmox redirects the API request',
+        `HTTP ${r.status} from ${config.pve.url}. The panel does not follow redirects, so the API token is not sent elsewhere.`, {
+          text: 'Check the Proxmox configuration and set PVE_URL to its verified https:// API address, without a path.',
         });
     } else if (r.status) {
       c.add('proxmox', 'pve:reach', 'error', 'Proxmox answers with an error', `HTTP ${r.status}: ${r.message}`);
@@ -134,19 +140,27 @@ async function checkProxmox(c, ctx) {
   const version = String(r.data?.version ?? '');
   ctx.major = Number(version.split('.')[0]) || 0;
   c.add('proxmox', 'pve:reach', 'ok', `Connected to Proxmox VE ${version}`, `Answer in ${r.ms} ms.`);
-  if (ctx.major && ctx.major < 8) {
+  const parts = version.match(/^(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number);
+  if (!parts || parts[0] < 9 || (parts[0] === 9 && (parts[1] < 2 || (parts[1] === 2 && parts[2] < 33)))) {
     c.add('proxmox', 'pve:version', 'warn', `Proxmox VE ${version} is older than the supported versions`,
-      'The panel is built and tested for Proxmox VE 8 and 9.', { text: 'Upgrade Proxmox VE.' });
+      'Guest ownership requires pve-manager 9.2.33 or newer on every node. This check sees only the connected node.',
+      { text: 'Upgrade every Proxmox VE node before assigning customer servers.' });
   }
 
-  if (!config.pve.verifyTls) {
-    c.add('proxmox', 'pve:tls', 'warn', 'The Proxmox certificate is not verified',
-      'PVE_VERIFY_TLS=false: someone in the network path could pose as Proxmox and receive the API token.', {
-        text: 'Copy the Proxmox CA to the panel, set PVE_CA_FILE and remove PVE_VERIFY_TLS=false.',
+  const pveProtocol = new URL(config.pve.url).protocol.replace(':', '');
+  const tlsProblems = [];
+  if (pveProtocol !== 'https') tlsProblems.push(`PVE_URL uses ${pveProtocol}:// instead of https://`);
+  if (!config.pve.verifyTls) tlsProblems.push('PVE_VERIFY_TLS=false disables certificate verification');
+  if (tlsProblems.length) {
+    c.add('proxmox', 'pve:tls', 'warn', 'The connection to Proxmox is not secure',
+      `${tlsProblems.join('; ')}. This is only allowed in explicit development/test mode; someone in the network path could read the API token.`, {
+        text: 'Use an https:// PVE_URL, remove PVE_VERIFY_TLS=false, and copy the Proxmox CA to the panel and set PVE_CA_FILE.',
         commands: ['scp root@<proxmox-node>:/etc/pve/pve-root-ca.pem ./certs/pve-root-ca.pem', 'PVE_CA_FILE=/app/certs/pve-root-ca.pem'],
       });
   } else {
-    c.add('proxmox', 'pve:tls', 'ok', 'The Proxmox certificate is verified');
+    c.add('proxmox', 'pve:tls', 'ok', 'The Proxmox certificate is verified',
+      config.pve.caFile ? `The API and console connections use the CA in ${config.pve.caFile}.`
+        : 'The API and console connections use the default trusted CAs.');
   }
 
   const theirs = Date.parse(r.date ?? '');
@@ -177,6 +191,8 @@ async function requirements(ctx) {
     [agentAudit, 'show IP addresses (guest agent)', 'warn'],
   ];
   if (ctx.creating) {
+    reqs.push({ path: '/vms', label: 'Guest identity during creation', role: 'PanelGuestAudit',
+      privs: [['VM.Audit', 'verify a guest before it joins the pool']] });
     for (const p of ['VM.Allocate', 'VM.Config.CPU', 'VM.Config.Memory', 'VM.Config.Disk', 'VM.Config.Cloudinit',
       'VM.Config.Options', 'VM.Config.Network']) poolPrivs.push([p, 'create servers']);
   }
@@ -210,6 +226,11 @@ async function requirements(ctx) {
     reqs.push({ path: `/storage/${st}`, label: `Storage ${st}`, privs: [['Datastore.AllocateSpace', 'create disks'], ['Datastore.Audit', 'show free space', 'warn']] });
   }
   if (config.network.enabled) {
+    if (!poolPrivs.some(([p]) => p === 'VM.Config.Network')) poolPrivs.push(['VM.Config.Network', 'restore managed firewall rules']);
+    reqs.push({ path: '/', label: 'Datacenter firewall', role: 'PanelAudit', privs: [['Sys.Audit', 'verify firewall before starting servers']] });
+    for (const node of new Set([...ctx.guests.values()].map((g) => g.node).filter(Boolean))) {
+      reqs.push({ path: `/nodes/${node}`, label: `Host firewall ${node}`, role: 'PanelAudit', privs: [['Sys.Audit', 'verify host firewall']] });
+    }
     reqs.push({ path: '/sdn', label: 'SDN (customer networks)', role: 'PanelNetwork', privs: [['SDN.Audit', 'read networks'], ['SDN.Allocate', 'create networks']] });
     reqs.push({ path: `/sdn/zones/${config.network.zone}`, label: `SDN zone ${config.network.zone}`, role: 'PanelNetwork', privs: [['SDN.Use', 'connect servers']] });
   }
@@ -431,9 +452,13 @@ async function checkContainerImages(c, ctx) {
 }
 
 async function checkNetworks(c, ctx) {
+  if (config.network.trustAssigned) {
+    c.add('network', 'net:assigned-trusted', 'warn', 'Assigned server networks are trusted',
+      'The panel does not verify isolation of manually assigned servers or their backups and snapshots.');
+  }
   if (!config.network.enabled) {
-    c.add('network', 'net:off', 'info', 'Customer networks are off',
-      'Servers keep the network of their template; customers are not isolated from each other by the panel. Set CUSTOMER_NETWORKS=true to give every customer an isolated network.');
+    c.add('network', 'net:off', config.network.trustExternal ? 'warn' : 'info', 'Customer networks are off',
+      config.network.trustExternal ? 'External isolation is trusted but not verified by the panel.' : 'Customer-created servers cannot be created or started until customer networks are enabled or external isolation is explicitly trusted.');
     return;
   }
   const nets = allNetworks();
@@ -489,49 +514,37 @@ async function checkNetworks(c, ctx) {
     }
   } catch (err) {
     if (!isForbidden(err)) throw err;
-    c.add('network', 'net:dcfw', 'skipped', 'Couldn\'t check the datacenter firewall',
-      'Reading it needs Sys.Audit on /, which the panel doesn\'t otherwise need. Customer isolation only works while it is on.', {
-        text: 'Optional, read-only: give the panel Sys.Audit on / (not inherited), so this check can see it.',
+    c.add('network', 'net:dcfw', 'error', 'Couldn\'t check the datacenter firewall',
+      'Reading it needs Sys.Audit on /. Starts are blocked when the panel cannot verify it.', {
+        text: 'Give the panel read-only Sys.Audit on / (not inherited) so it can verify isolation.',
         commands: ['pveum role add PanelAudit --privs "Sys.Audit"', `pveum acl modify / --users ${tokenUser()} --roles PanelAudit --propagate 0`],
       });
   }
 
-  // Every customer-created server: NIC firewall flag, VM firewall on, panel rules present
-  const rows = db.prepare(`
-    SELECT v.vmid, n.vnet FROM vms v JOIN networks n ON n.user_id = v.user_id
+  // Check all NICs, exact rule order and per-device IP filters, not comments.
+  const rows = db.prepare(`SELECT v.* FROM vms v
     WHERE v.created_by_customer = 1 AND v.state = 'ready'`).all();
   const broken = [];
   let checked = 0;
   for (const row of rows) {
     const g = ctx.guests.get(row.vmid);
-    if (!g) continue;
+    if (!guestIdentityMatches(row, g)) { broken.push(`${row.vmid}: guest identity not verified`); continue; }
     try {
-      const p = guestPath(g);
-      const [cfg, opts, rules] = await Promise.all([
-        pve.get(`${p}/config`), pve.get(`${p}/firewall/options`), pve.get(`${p}/firewall/rules`),
-      ]);
-      const why = [];
-      const nic = Object.entries(cfg).find(([k, v]) => /^net\d+$/.test(k) && new RegExp(`bridge=${row.vnet}(,|$)`).test(String(v)));
-      if (!nic) why.push(`not connected to ${row.vnet}`);
-      else if (!/(^|,)firewall=1(,|$)/.test(String(nic[1]))) why.push('firewall flag off on the network card');
-      if (Number(opts?.enable) !== 1) why.push('VM firewall off');
-      if (!rules.some((r) => r.comment === 'panel: allow own network')) why.push('panel rules missing');
-      if (why.length) broken.push(`${row.vmid}: ${why.join(', ')}`);
+      const net = networkOf(row.user_id);
+      if (!net) throw new Error('customer network missing');
+      await verifyIsolation(guestPath(g), net);
       checked += 1;
-    } catch {
-      // unreadable: the permission check already reports why
+    } catch (err) {
+      broken.push(`${row.vmid}: ${err.message}`);
     }
   }
   if (broken.length) {
-    c.add('network', 'net:isolation', 'error', `${broken.length} customer server${broken.length > 1 ? 's are' : ' is'} not isolated`,
-      broken.join('; ') + '.', {
-        text: 'In Proxmox, for each server: Firewall, Options, Firewall = Yes; Hardware, Network Device, Firewall checked. '
-          + 'Missing panel rules are added again when the panel restarts.',
-        commands: ['pvesh set /nodes/<node>/qemu/<vmid>/firewall/options --enable 1'],
-      });
+    c.add('network', 'net:isolation', 'error', `${broken.length} customer server${broken.length > 1 ? 's need' : ' needs'} isolation checks`,
+      broken.join('; '), { text: 'Stop the server and ask an administrator to restore its network and firewall configuration.' });
   } else if (checked) {
-    c.add('network', 'net:isolation', 'ok', `All ${checked} customer-created servers are isolated`, 'Firewall on, panel rules present.');
+    c.add('network', 'net:isolation', 'ok', `All ${checked} customer-created servers passed isolation checks`, 'All network devices, filters and firewall rules checked.');
   }
+
 }
 
 async function checkRemote(c) {
@@ -612,14 +625,15 @@ function checkEmail(c) {
 
 function checkSecurity(c, ctx) {
   const secret = config.jwtSecret;
-  if (secret.length < 32 || /change-?me|replace-?(me|with)|^(secret|password|example)/i.test(secret)) {
+  const weak = weakJwtSecretReason(secret);
+  if (weak) {
     c.add('security', 'sec:jwt', 'error', 'JWT_SECRET is weak',
-      'It signs every session and protects the stored 2FA and SMTP secrets. A guessable value lets anyone forge a sign-in.', {
+      `It signs every session and protects the stored 2FA and SMTP secrets (${weak}). A guessable value lets anyone forge a sign-in.`, {
         text: 'Set a long random value and restart. Everyone has to sign in again; stored two-factor and SMTP secrets must be set up again.',
         commands: ['openssl rand -base64 48'],
       });
   } else {
-    c.add('security', 'sec:jwt', 'ok', 'JWT_SECRET is long and random-looking');
+    c.add('security', 'sec:jwt', 'ok', 'JWT_SECRET meets the startup checks', 'Use a randomly generated secret. Its randomness cannot be checked here.');
   }
 
   const publicUrls = Object.values(config.oidc.publicUrl).filter(Boolean);
@@ -644,8 +658,12 @@ function checkSecurity(c, ctx) {
   } else if (!loopback && !inContainer) {
     c.add('security', 'sec:admin', 'warn', `The admin interface listens on ${config.adminHost}`,
       'Anyone who can reach that address gets the sign-in page of the administration.', { text: 'Use ADMIN_HOST=127.0.0.1 with an SSH tunnel, or restrict it with a firewall/VPN.' });
+  } else if (inContainer && !loopback) {
+    c.add('security', 'sec:admin', 'skipped', 'The panel cannot verify where Docker publishes the admin port',
+      'Check that Docker publishes port 3001 only on the host loopback or a private admin VPN, and keep untrusted containers off the panel network.');
   } else {
-    c.add('security', 'sec:admin', 'ok', 'The admin interface is not exposed', inContainer ? 'Inside a container: make sure port 3001 is only published on 127.0.0.1 of the host.' : '');
+    c.add('security', 'sec:admin', 'ok', 'The admin interface listens on loopback only',
+      'Check separately that no public reverse proxy forwards requests to this port.');
   }
 
   // A passkey doesn't stop a stolen password from being used: only 2FA (or no password sign-in) does
@@ -699,8 +717,8 @@ async function checkMaintenance(c) {
   const days = newest ? Math.floor((Date.now() - newest) / 86_400_000) : null;
   if (days === null || days > 7) {
     c.add('maintenance', 'bak:db', 'info', days === null ? 'No database backup found' : `The newest database backup is ${days} days old`,
-      'Only backups written with npm run db:backup next to the database are seen here; your own volume backups count just as well.',
-      { text: 'Back up the database regularly, e.g. daily with cron:', commands: ['docker compose exec panel npm run db:backup'] });
+      'The panel can only see local database copies. Keep another copy on storage the panel cannot write to or delete.',
+      { text: 'Back up the database regularly, copy it off this host, and verify you can restore it.', commands: ['docker compose exec panel npm run db:backup'] });
   } else {
     c.add('maintenance', 'bak:db', 'ok', `Database backed up ${days === 0 ? 'today' : `${days} day${days > 1 ? 's' : ''} ago`}`);
   }

@@ -62,6 +62,20 @@ test('invitation: one-time link, own password, old links die on resend', async (
   assert.equal((await c.post('/api/invite/check', { token: second })).json.valid, true);
 });
 
+test('setting a password with an invitation revokes existing sessions and the link works only once', async () => {
+  const c = await stack.customerWith('invite-session@example.com');
+  assert.equal((await admin.post(`/api/admin/users/${c.userId}/invite`)).status, 200);
+  const mail = await waitFor(() => stack.smtp.messages.find((m) => m.to === 'invite-session@example.com'), { what: 'invitation' });
+  const token = /#invite=([A-Za-z0-9_-]+)/.exec(mail.text)[1];
+  const requests = await Promise.all([
+    stack.customer().post('/api/invite/accept', { token, password: 'a-new-password-one' }),
+    stack.customer().post('/api/invite/accept', { token, password: 'a-new-password-two' }),
+  ]);
+  assert.deepEqual(requests.map((r) => r.status).sort(), [200, 400]);
+  assert.equal((await c.get('/api/auth/me')).status, 401);
+  assert.equal((await stack.customer().post('/api/invite/accept', { token, password: 'another-long-password' })).status, 400);
+});
+
 let leaving;      // customer with a server, network and VPN device (deleted in the last test)
 let leavingVm;
 

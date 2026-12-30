@@ -9,8 +9,9 @@
 // restart never repeats or skips one.
 
 import { db, audit } from './db.js';
-import { clusterGuests, guestPath, pve, waitTask } from './pve.js';
+import { clusterGuests, guestPath, pve, waitTask, verifyGuestIdentity } from './pve.js';
 import { destroyServer } from './cleanup.js';
+import { beginGuestOperation, trackGuestOperation } from './backups.js';
 import {
   emailConfigured, sendMail, expiryReminderMessage, expiredMessage,
   finalWarningMessage, expiryDeletedMessage, expirySummaryMessage,
@@ -176,7 +177,8 @@ async function runOnce({ log, now = Date.now() } = {}) {
     for (const row of rows) {
       const name = `${row.label || guests.get(row.vmid)?.name || `server ${row.vmid}`} (${row.vmid}, ${row.email})`;
       const sent = new Set(JSON.parse(row.expiry_notified || '[]'));
-      const save = () => db.prepare('UPDATE vms SET expiry_notified = ? WHERE vmid = ?').run(JSON.stringify([...sent]), row.vmid);
+      const save = () => db.prepare('UPDATE vms SET expiry_notified = ? WHERE vmid = ? AND assignment_token = ?')
+        .run(JSON.stringify([...sent]), row.vmid, row.assignment_token);
       const actor = { account: { id: row.user_id }, ip: 'expiry' };
       const exp = Date.parse(row.expires_at);
       const info = expiryInfo(row, settings);
@@ -184,11 +186,27 @@ async function runOnce({ log, now = Date.now() } = {}) {
         if (!row.expired_at) {
           if (now >= exp) {
             // Expired: stop it (data stays), customer can no longer start it
-            const guest = guests.get(row.vmid);
-            if (guest && guest.status !== 'stopped') {
-              await waitTask(guest.node, await pve.post(`${guestPath(guest)}/status/stop`));
-            }
-            db.prepare('UPDATE vms SET expired_at = ? WHERE vmid = ?').run(new Date(now).toISOString(), row.vmid);
+            const release = beginGuestOperation(row.vmid);
+            let uncertain = false;
+            try {
+              const current = db.prepare('SELECT * FROM vms WHERE vmid = ?').get(row.vmid);
+              if (!current || current.assignment_token !== row.assignment_token || current.lifecycle_id !== row.lifecycle_id) {
+                throw new Error('The server assignment or state has changed');
+              }
+              const guest = await verifyGuestIdentity(row);
+              if (guest.status !== 'stopped') {
+                uncertain = true;
+                const upid = await pve.post(`${guestPath(guest)}/status/stop`);
+                trackGuestOperation(row.vmid, guest.node, upid ?? null);
+                await waitTask(guest.node, upid);
+                uncertain = false;
+              }
+              db.prepare('UPDATE vms SET expired_at = ? WHERE vmid = ? AND assignment_token = ?')
+                .run(new Date(now).toISOString(), row.vmid, row.assignment_token);
+            } catch (err) {
+              if (/^Proxmox task failed:/.test(err.message) || (err.statusCode >= 400 && err.statusCode < 500)) uncertain = false;
+              throw err;
+            } finally { if (!uncertain) release(); }
             const deleteAt = new Date(now + settings.graceDays * DAY).toISOString();
             if (await notify(row, expiredMessage(row, { deleteAt, willDelete: !!row.created_by_customer, canExtend: info.canExtend }))) sent.add('expired');
             save();
@@ -225,7 +243,7 @@ async function runOnce({ log, now = Date.now() } = {}) {
         if (settings.pauseDeletions) { summary.paused.push(name); continue; }
         if (!sent.has('expired') && !sent.has('final')) { summary.blocked.push(name); continue; }
 
-        await destroyServer(actor, row.vmid);
+        await destroyServer(actor, row.vmid, row);
         await notify(row, expiryDeletedMessage(row));
         audit(actor, row.vmid, 'server_expired_deleted', { expiredAt: row.expired_at });
         summary.deleted.push(name);

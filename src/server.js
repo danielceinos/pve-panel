@@ -7,8 +7,8 @@ import rateLimit from '@fastify/rate-limit';
 import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
 
-import { config } from './config.js';
-import { db } from './db.js';
+import { config, trustProxySetting } from './config.js';
+import { db, recoverInterruptedWork } from './db.js';
 import { bootstrapAdmin } from './bootstrap.js';
 import { versionInfo, updateStatus } from './version.js';
 import { startExpiryScheduler } from './expiry.js';
@@ -23,7 +23,7 @@ import consoleRoutes from './routes/console.js';
 import vpnRoutes from './routes/vpn.js';
 import mcpRoutes from './routes/mcp.js';
 import { syncOnStartup } from './vpn.js';
-import { reapplyIsolation, syncVnetAliases } from './network.js';
+import { checkCustomerIsolation, syncVnetAliases } from './network.js';
 import adminRoutes from './routes/admin.js';
 import { PveError } from './pve.js';
 
@@ -98,18 +98,19 @@ async function brandingFiles(app) {
     prefix: '/branding/',
     decorateReply: false,
     allowedPath: (p) => { const f = p.replace(/^\//, ''); return ICON_FILE.test(f) || LOGO_FILE.test(f); },
-    setHeaders: (res) => {
+    setHeaders: (reply) => {
       // Files added by the operator: never allow scripts, even in an SVG opened directly.
-      res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
-      res.setHeader('Cache-Control', 'public, max-age=3600');
+      reply.header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
+      reply.header('Cache-Control', 'public, max-age=3600');
     },
   });
 }
 
-async function buildServer(name, setup) {
+async function buildServer(name, trustedProxies, setup) {
   const app = Fastify({
     logger: { base: { server: name } },
-    trustProxy: true, // run behind nginx/Caddy terminating TLS
+    // Only forwarding headers from the configured proxies are honoured.
+    trustProxy: trustProxySetting(trustedProxies),
     bodyLimit: 64 * 1024,
   });
   app.setErrorHandler(errorHandler);
@@ -133,7 +134,7 @@ async function buildServer(name, setup) {
 
 // ---- Customer panel ---------------------------------------------------------
 // Contains no admin routes at all.
-const customer = await buildServer('customer', async (app) => {
+const customer = await buildServer('customer', config.trustedProxies, async (app) => {
   await app.register(websocket, { options: { maxPayload: 16 * 1024 * 1024 } });
   await app.register(authPlugin, { scope: 'customer' });
   await app.register(vmRoutes);
@@ -155,7 +156,7 @@ const customer = await buildServer('customer', async (app) => {
 });
 
 // ---- Admin interface --------------------------------------------------------
-const admin = await buildServer('admin', async (app) => {
+const admin = await buildServer('admin', config.adminTrustedProxies, async (app) => {
   await app.register(authPlugin, { scope: 'admin' });
   await app.register(adminRoutes);
 
@@ -166,6 +167,9 @@ const admin = await buildServer('admin', async (app) => {
 });
 
 admin.log.info(`pve-panel ${versionInfo.version}${versionInfo.commit ? ` (${versionInfo.commit.slice(0, 7)})` : ''}, Node ${process.version}`);
+if (config.trustedProxies.length) admin.log.info(`Trusted customer proxies: ${config.trustedProxies.join(', ')}`);
+if (config.adminTrustedProxies.length) admin.log.info(`Trusted admin proxies: ${config.adminTrustedProxies.join(', ')}`);
+recoverInterruptedWork();
 bootstrapAdmin(admin.log);
 startExpiryScheduler(admin.log);
 startUpdateTracker(admin.log);
@@ -180,9 +184,9 @@ setTimeout(() => updateStatus().then((u) => {
 }), 15_000).unref();
 
 // Make sure the VPN gateway matches the database (e.g. after it was rebuilt),
-// and every customer server carries the current isolation rules.
+// and report any customer server whose isolation needs operator attention.
 syncOnStartup(admin.log);
-reapplyIsolation(admin.log).catch((err) => admin.log.warn(`Isolation check failed: ${err.message}`));
+checkCustomerIsolation(admin.log).catch((err) => admin.log.warn(`Isolation check failed: ${err.message}`));
 syncVnetAliases(admin.log).catch((err) => admin.log.warn(`VNet aliases not updated: ${err.message}`));
 
 // Secure cookies are dropped by browsers on plain http (except localhost).

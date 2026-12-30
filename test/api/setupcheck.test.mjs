@@ -36,7 +36,9 @@ test('a fresh setup: connection, rights and security basics', async () => {
 
   const r = await run();
   assert.equal(find(r, 'pve:reach').status, 'ok');
-  assert.match(find(r, 'pve:reach').title, /Proxmox VE 9\.0\.6/);
+  assert.match(find(r, 'pve:reach').title, /Proxmox VE 9\.2\.33/);
+  assert.equal(find(r, 'pve:tls').status, 'warn', 'the test mock uses plain HTTP');
+  assert.match(find(r, 'pve:tls').detail, /http:\/\/ instead of https:\/\//);
   assert.equal(find(r, 'pve:clock').status, 'ok');
   assert.equal(find(r, 'perm:/pool/customers').status, 'ok');
   assert.equal(find(r, 'perm:/sdn').status, 'ok');
@@ -73,6 +75,7 @@ test('templates: missing cloud-init drive and guest agent, low storage', async (
   assert.ok(bad.fix.commands.some((c) => /qm set 9001 --ide2 VMStorage:cloudinit/.test(c)));
   // rights for creating servers are checked once templates are offered
   assert.equal(find(r, 'perm:/vms/9000').status, 'ok');
+  assert.equal(find(r, 'perm:/vms').status, 'ok');
   assert.equal(find(r, 'perm:/storage/VMStorage').status, 'ok');
 
   stack.mock.storageStatus.VMStorage.avail = 4 * 2 ** 30;
@@ -134,7 +137,7 @@ test('customer isolation: datacenter firewall, VM firewall, panel rules', async 
   r = await run();
   const iso = find(r, 'net:isolation');
   assert.equal(iso.status, 'error');
-  assert.match(iso.detail, new RegExp(`${vmid}: VM firewall off`));
+  assert.match(iso.detail, new RegExp(`${vmid}:.*firewall`));
   const dc = find(r, 'net:dcfw');
   assert.equal(dc.status, 'error');
   assert.match(dc.title, /NOT isolated/);
@@ -143,7 +146,7 @@ test('customer isolation: datacenter firewall, VM firewall, panel rules', async 
   // Without Sys.Audit on / the firewall can't be read: "not checked", with the optional grant
   stack.mock.perms['/'] = [];
   r = await run();
-  assert.equal(find(r, 'net:dcfw').status, 'skipped');
+  assert.equal(find(r, 'net:dcfw').status, 'error');
   assert.ok(find(r, 'net:dcfw').fix.commands.some((x) => x.includes('PanelAudit')));
   stack.mock.perms['/'] = ['Sys.Audit'];
   stack.mock.cluster.firewall.enable = 1;

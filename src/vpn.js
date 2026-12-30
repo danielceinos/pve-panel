@@ -19,9 +19,9 @@ import crypto from 'node:crypto';
 import QRCode from 'qrcode';
 import { db, audit } from './db.js';
 import { config } from './config.js';
-import { locateGuest, guestPath } from './pve.js';
+import { locateGuest, verifyGuestIdentity, guestPath } from './pve.js';
 import { agentExec } from './agent.js';
-import { networkOf, allNetworks, ensureVpnRules } from './network.js';
+import { networkOf, allNetworks, verifyIsolation } from './network.js';
 
 const { prefix: vpnPrefix, maxDevices, endpoint } = config.vpn;
 const customerPrefix = config.network.prefix;
@@ -250,11 +250,11 @@ export async function addDevice(req, name) {
 
 async function addVpnRulesToServers(userId, net) {
   const rows = db.prepare(
-    "SELECT vmid FROM vms WHERE user_id = ? AND created_by_customer = 1 AND state = 'ready'"
+    "SELECT * FROM vms WHERE user_id = ? AND created_by_customer = 1 AND state = 'ready'"
   ).all(userId);
-  for (const { vmid } of rows) {
-    const guest = await locateGuest(vmid).catch(() => null);
-    if (guest) await ensureVpnRules(guestPath(guest), net);
+  for (const row of rows) {
+    const guest = await verifyGuestIdentity(row);
+    await verifyIsolation(guestPath(guest), net);
   }
 }
 

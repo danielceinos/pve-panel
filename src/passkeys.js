@@ -16,6 +16,7 @@ import {
 } from '@simplewebauthn/server';
 import { db } from './db.js';
 import { config } from './config.js';
+import { authEpoch, securityVersion, sessionIsValid } from './sessions.js';
 
 const CHALLENGE_MS = 5 * 60 * 1000;
 const b64u = (buf) => Buffer.from(buf).toString('base64url');
@@ -95,13 +96,31 @@ export async function registrationOptions(scope, req, user) {
     authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
     timeout: CHALLENGE_MS,
   });
-  const key = remember({ challenge: options.challenge, rpID: rp.rpID, origin: rp.origin, userId: user.id });
+  if (securityVersion(user.id) !== req.user.sv || !sessionIsValid(req.sessionId, user.id, scope, req.user.sv)) {
+    throw new PasskeyError(401, 'This request expired. Please try again.');
+  }
+  const key = remember({
+    challenge: options.challenge,
+    rpID: rp.rpID,
+    origin: rp.origin,
+    userId: user.id,
+    scope,
+    sessionId: req.sessionId,
+    securityVersion: req.user.sv,
+  });
   return { options, key };
 }
 
-export async function finishRegistration(user, key, response, name) {
+export async function finishRegistration(user, key, response, name, { scope, sessionId, securityVersion: securityVersionClaim } = {}) {
   const pending = take(key);
-  if (!pending || pending.userId !== user.id) throw new PasskeyError(400, 'This request expired. Please try again.');
+  if (!pending
+      || pending.userId !== user.id
+      || pending.scope !== scope
+      || !pending.sessionId
+      || pending.sessionId !== sessionId
+      || pending.securityVersion !== securityVersionClaim) {
+    throw new PasskeyError(400, 'This request expired. Please try again.');
+  }
   let result;
   try {
     result = await verifyRegistrationResponse({
@@ -115,17 +134,26 @@ export async function finishRegistration(user, key, response, name) {
     throw new PasskeyError(400, `The passkey could not be verified: ${err.message}`);
   }
   if (!result.verified) throw new PasskeyError(400, 'The passkey could not be verified');
+  if (securityVersion(user.id) !== securityVersionClaim
+      || !sessionIsValid(sessionId, user.id, scope, securityVersionClaim)) {
+    throw new PasskeyError(401, 'This request expired. Please try again.');
+  }
   const { credential, credentialDeviceType, credentialBackedUp } = result.registrationInfo;
   if (db.prepare('SELECT 1 FROM passkeys WHERE id = ?').get(credential.id)) {
     throw new PasskeyError(409, 'This passkey is already registered');
   }
   const clean = String(name ?? '').trim().slice(0, 60) || 'Passkey';
-  db.prepare(`
+  const inserted = db.prepare(`
     INSERT INTO passkeys (id, user_id, rp_id, public_key, counter, transports, device_type, backed_up, name)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-    credential.id, user.id, pending.rpID, b64u(credential.publicKey), credential.counter,
+    SELECT ?, u.id, ?, ?, ?, ?, ?, ?, ? FROM users u
+    WHERE u.id = ? AND u.security_version = ? AND u.deleting = 0 AND (? != 'admin' OR u.is_admin = 1)
+      AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = ? AND s.user_id = u.id AND s.scope = ?
+                  AND s.security_version = u.security_version AND s.expires_at > ?)`).run(
+    credential.id, pending.rpID, b64u(credential.publicKey), credential.counter,
     JSON.stringify(credential.transports ?? []), credentialDeviceType, credentialBackedUp ? 1 : 0, clean,
+    user.id, securityVersionClaim, scope, sessionId, scope, Math.floor(Date.now() / 1000),
   );
+  if (!inserted.changes) throw new PasskeyError(401, 'This request expired. Please try again.');
   return { id: credential.id, name: clean, synced: credentialDeviceType === 'multiDevice' };
 }
 
@@ -135,16 +163,19 @@ export async function authenticationOptions(scope, req) {
   const rp = relyingParty(scope, req);
   requireUsable(rp);
   // No allowCredentials: the browser offers the passkeys it has for this domain.
+  const epoch = authEpoch();
   const options = await generateAuthenticationOptions({ rpID: rp.rpID, userVerification: 'required', timeout: CHALLENGE_MS });
-  const key = remember({ challenge: options.challenge, rpID: rp.rpID, origin: rp.origin });
+  if (epoch !== authEpoch()) throw new PasskeyError(401, 'The sign-in took too long. Please try again.');
+  const key = remember({ challenge: options.challenge, rpID: rp.rpID, origin: rp.origin, scope, epoch });
   return { options, key };
 }
 
 /** Verifies a sign-in; returns the user row. Same error for every failure reason. */
-export async function finishAuthentication(key, response) {
+export async function finishAuthentication(key, response, scope) {
   const refused = () => new PasskeyError(401, 'This passkey was not accepted. Use a passkey registered for this panel.');
   const pending = take(key);
   if (!pending) throw new PasskeyError(401, 'The sign-in took too long. Please try again.');
+  if (pending.scope !== scope || pending.epoch !== authEpoch()) throw refused();
   const stored = typeof response?.id === 'string' ? db.prepare('SELECT * FROM passkeys WHERE id = ?').get(response.id) : null;
   if (!stored || stored.rp_id !== pending.rpID) throw refused();
   const user = db.prepare('SELECT * FROM users WHERE id = ?').get(stored.user_id);
@@ -171,10 +202,13 @@ export async function finishAuthentication(key, response) {
   } catch {
     throw refused();
   }
-  if (!result.verified) throw refused();
+  if (!result.verified || pending.epoch !== authEpoch()
+      || !db.prepare('SELECT 1 FROM passkeys WHERE id = ? AND user_id = ?').get(stored.id, user.id)) throw refused();
+  const current = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+  if (!current || current.deleting || current.security_version !== user.security_version) throw refused();
   db.prepare("UPDATE passkeys SET counter = ?, backed_up = ?, last_used_at = datetime('now') WHERE id = ?")
     .run(result.authenticationInfo.newCounter, result.authenticationInfo.credentialBackedUp ? 1 : 0, stored.id);
-  return user;
+  return current;
 }
 
 // ---- Management ------------------------------------------------------------------------

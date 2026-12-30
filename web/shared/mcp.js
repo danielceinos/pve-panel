@@ -1,39 +1,7 @@
-// Personal access tokens for MCP clients: the "MCP access" card on the account page.
-
-import { api, esc, toast, fail, confirmAction, promptText } from '/shared/ui.js';
+// Personal access tokens for MCP clients on the account page.
+import { api, esc, toast, fail, confirmAction } from '/shared/ui.js';
 
 const when = (d) => (d ? new Date(`${d.replace(' ', 'T')}Z`).toLocaleDateString() : 'never');
-
-async function createTokenFlow(container) {
-  const name = await promptText('Name this token', {
-    value: 'MCP token',
-    okLabel: 'Next',
-    minLength: 1,
-    hint: 'For example, "Claude Desktop" or "My laptop". You will only see the token once.',
-  });
-  if (!name) return;
-
-  let created;
-  try {
-    created = await api('/api/account/mcp-tokens', { method: 'POST', body: { name } });
-  } catch (err) {
-    if (!/password/i.test(err.message)) return fail(err);
-    const password = await promptText('Confirm with your password to create a token.', {
-      type: 'password',
-      okLabel: 'Create token',
-      minLength: 1,
-      hint: 'You signed in a while ago. This makes sure it is really you.',
-    });
-    if (!password) return;
-    try {
-      created = await api('/api/account/mcp-tokens', { method: 'POST', body: { name, password } });
-    } catch (err2) {
-      return fail(err2);
-    }
-  }
-  toast(`Token “${created.name}” created. Copy it now.`);
-  renderMcpTokens(container, { revealed: created });
-}
 
 /** The "MCP access" card on the account page. */
 export async function renderMcpTokens(container, { revealed = null } = {}) {
@@ -46,8 +14,8 @@ export async function renderMcpTokens(container, { revealed = null } = {}) {
     <section class="security-card mcp-card">
       <div>
         <h2 class="twofa-title">MCP access ${list.length ? `<span class="pill pill-running">${list.length}</span>` : '<span class="pill">None</span>'}</h2>
-        <p class="muted">Connect an AI assistant to the panel with the Model Context Protocol (MCP).
-          A token acts as your account and can only manage your own servers.</p>
+        <p class="muted">Connect an AI assistant with the Model Context Protocol (MCP).
+          Read-only tokens can view your account and servers. Write tokens can also change or delete your servers and backups.</p>
         <p class="muted small">Endpoint: <span class="mono">${esc(endpoint)}</span><br>
           Header: <span class="mono">Authorization: Bearer &lt;token&gt;</span></p>
         ${revealed ? `
@@ -62,27 +30,45 @@ export async function renderMcpTokens(container, { revealed = null } = {}) {
               <li data-token="${t.id}">
                 <div>
                   <strong>${esc(t.name)}</strong>
-                  <span class="muted small"><span class="mono">${esc(t.prefix)}…</span> · created ${esc(when(t.createdAt))} · last used ${esc(when(t.lastUsedAt))}</span>
+                  <span class="muted small"><span class="mono">${esc(t.prefix)}…</span> · ${t.scope === 'write' ? 'Read and write' : 'Read only'} · expires ${esc(when(t.expiresAt))} · last used ${esc(when(t.lastUsedAt))}</span>
                 </div>
-                <div class="row">
-                  <button class="btn danger" data-remove-token>Remove</button>
-                </div>
+                <div class="row"><button type="button" class="btn danger" data-remove-token>Remove</button></div>
               </li>`).join('')}
           </ul>` : ''}
+        <form data-token-form class="schedule-form">
+          <label>Name <input name="name" required maxlength="60" value="MCP token"></label>
+          <label>Expires after (days) <input name="days" type="number" min="1" max="${data.maxDays}" value="${data.maxDays}" required></label>
+          <label class="check"><input type="checkbox" name="write"><span>Allow changes and deletion
+            <span class="muted">Only select this if the assistant needs to change your servers or backups.</span></span></label>
+          <label>Confirm your panel password <input name="password" type="password" autocomplete="current-password" required maxlength="200"></label>
+          <p class="muted small">Token creation requires your panel password, even after a recent sign-in.</p>
+          <div class="row"><button class="btn primary">Create token</button></div>
+        </form>
       </div>
-      <div class="row"><button class="btn primary" data-add-token>Create token</button></div>
     </section>`;
 
-  container.querySelector('[data-add-token]').onclick = () => createTokenFlow(container);
+  const form = container.querySelector('[data-token-form]');
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    if (!form.reportValidity()) return;
+    const button = form.querySelector('button');
+    button.disabled = true;
+    try {
+      const created = await api('/api/account/mcp-tokens', { method: 'POST', body: {
+        name: form.elements.name.value, password: form.elements.password.value,
+        scope: form.elements.write.checked ? 'write' : 'read', expiresInDays: Number(form.elements.days.value),
+      } });
+      toast(`Token “${created.name}” created. Copy it now.`);
+      await renderMcpTokens(container, { revealed: created });
+    } catch (err) { fail(err); button.disabled = false; }
+  };
   if (revealed) {
     container.querySelector('[data-copy-token]').onclick = async () => {
       try {
         if (!navigator.clipboard) throw new Error('Clipboard unavailable');
         await navigator.clipboard.writeText(revealed.token);
         toast('Token copied');
-      } catch {
-        toast('Copy failed. Select the token and copy it manually.', 'error');
-      }
+      } catch { toast('Copy failed. Select the token and copy it manually.', 'error'); }
     };
     container.querySelector('[data-dismiss-token]').onclick = () => renderMcpTokens(container);
   }

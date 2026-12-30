@@ -15,8 +15,15 @@ if (!user) {
   console.error(`No user with email ${email}`);
   process.exit(1);
 }
-reset(user.id);
-db.prepare("INSERT INTO audit_log (user_id, action, detail, ip) VALUES (?, 'cli_twofa_reset', ?, 'cli')")
-  .run(user.id, JSON.stringify({ email }));
+db.exec('BEGIN IMMEDIATE');
+try {
+  reset(user.id);
+  db.prepare("INSERT INTO audit_log (user_id, action, detail, ip) VALUES (?, 'cli_twofa_reset', ?, 'cli')")
+    .run(user.id, JSON.stringify({ email }));
+  db.exec('COMMIT');
+} catch (err) {
+  db.exec('ROLLBACK');
+  throw err;
+}
 console.log(`Two-factor authentication removed for ${email}.`
   + (user.totp_required ? ' It is required for this account, so it will be set up again at the next sign-in.' : ''));

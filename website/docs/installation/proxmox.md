@@ -6,7 +6,13 @@ sidebar_position: 1
 Run these commands on any cluster node. They create a dedicated user with only the
 rights the panel needs. Start with **the basics**, then add the sections for the
 features you use. The [Setup check](../administration/setup-check) in the admin
-interface checks exactly these rights and shows the command for anything missing.
+interface checks some rights and suggests commands for missing ones; review its
+suggestions and verify effective rights independently.
+
+Do not use `root@pam` or an administrator role. Add only the rights for the
+features you enable. Some features may need extra read/config rights (for
+example `VM.Config.Options`, SDN or firewall read) depending on version. Verify
+them against your Proxmox version and enabled features.
 
 ## Overview
 
@@ -14,24 +20,32 @@ interface checks exactly these rights and shows the command for anything missing
 |---|---|---|
 | **Basics** (always) | `/pool/customers` | PanelCustomer: `VM.Audit VM.PowerMgmt VM.Console VM.Snapshot VM.Snapshot.Rollback` + guest agent read¹ |
 | Customers create servers | `/pool/customers` | + `VM.Allocate VM.Config.CPU VM.Config.Memory VM.Config.Disk VM.Config.Cloudinit VM.Config.Options VM.Config.Network` |
-| | `/pool/templates` | PanelCustomer (needs `VM.Audit VM.Clone`) |
-| | `/storage/<disk storage>` | PanelCustomer (needs `Datastore.AllocateSpace Datastore.Audit`) |
+| Read guest identities during creation | `/vms` | PanelGuestAudit: `VM.Audit` |
+| Templates | `/pool/templates` | PanelTemplate: `VM.Audit VM.Clone` |
+| Disk storage for new servers | `/storage/<disk storage>` | PanelStorage: `Datastore.AllocateSpace Datastore.Audit` |
 | Containers from images (LXC) | `/storage/<image storage>`, e.g. `/storage/local` | PanelImages: `Datastore.Audit` (plus "create servers") |
 | Windows templates, Tailscale, Windows updates, file uploads | `/pool/customers` | + guest agent commands² |
 | Customer networks (`CUSTOMER_NETWORKS=true`) | `/sdn` (covers `/sdn/zones/<zone>`) | PanelNetwork: `SDN.Audit SDN.Allocate SDN.Use` |
 | WireGuard VPN (`VPN_ENABLED=true`) | `/vms/<gateway VMID>` | PanelGateway: `VM.Audit` + guest agent commands² |
 | Backups | `/pool/customers` | + `VM.Backup VM.Config.HWType VM.Config.CDROM` (and the `VM.Config.*` of "create servers") |
 | | `/storage/<backup storage>` | PanelBackup: `Datastore.AllocateSpace Datastore.Audit` |
-| Setup check sees the datacenter firewall (optional) | `/` (not inherited) | PanelAudit: `Sys.Audit` |
+| Datacenter firewall read | `/` (not inherited) | PanelAudit: `Sys.Audit`, when needed for checks or enabled networking |
 
-¹ Proxmox VE 9: `VM.GuestAgent.Audit` · Proxmox VE 8: `VM.Monitor`
-² Proxmox VE 9: `VM.GuestAgent.Unrestricted` · Proxmox VE 8: `VM.Monitor`
-
-The privilege names changed in Proxmox VE 9 (`VM.Monitor` was split into
-`VM.GuestAgent.*`). The commands below use the PVE 9 names; on PVE 8 replace both
-`VM.GuestAgent.Audit` and `VM.GuestAgent.Unrestricted` with `VM.Monitor`.
+¹ `VM.GuestAgent.Audit` · ² `VM.GuestAgent.Unrestricted`.
 
 ## The basics
+
+**Guest ownership requires Proxmox VE 9.2.33 or newer on every node.** The panel
+checks each guest's Proxmox identity using `VM.Audit`; no extra write privilege is
+needed for that check. Older versions do not provide a safe identity for both VMs
+and containers, so assignments without it are unavailable to customers. Upgrade
+all nodes before assigning servers. An older guest may need a configuration change
+on an upgraded node before Proxmox gives it an identity.
+
+After upgrading an existing panel, review each existing assignment in Proxmox and
+explicitly assign it again in the Servers tab (or with `vm:assign`). The panel does
+not automatically trust an old assignment based only on its server ID. Reassigning
+a different guest clears the old server's panel setup state and expiry settings.
 
 ```bash
 pveum user add panel@pve --comment "PVE Panel"
@@ -52,31 +66,49 @@ Copy the token secret shown at the end (`PVE_TOKEN_ID=panel@pve!panel`,
 pveum pool modify customers --vms 101,102
 ```
 
-Servers outside the pool are invisible to the panel even if someone assigns them by
-mistake, which is a useful second safety net.
+This pool limits access only if no other direct or inherited ACL grants rights
+outside it. Review the user's and token's effective permissions.
 
 :::note Token with privilege separation
-If you create the token with `--privsep 1`, the token doesn't inherit the user's
-rights: give every `pveum acl modify` below to the token instead, with
-`--tokens 'panel@pve!panel'` in place of `--users panel@pve`.
+With `--privsep 0` as in the example, the token inherits the user's rights.
+With `--privsep 1`, Proxmox computes the token's effective permissions as the
+**intersection** of the user's and the token's ACLs. The token does not get
+rights the user lacks, and it needs its own ACLs too: grant every role below to
+the user (or a group) **and** to the token with `--tokens 'panel@pve!panel'`.
+Check both with `pveum user permissions panel@pve` and
+`pveum user token permissions panel@pve panel`.
+See [Proxmox user management](https://pve.proxmox.com/wiki/User_Management#API_Tokens).
 :::
 
 ## Customers create servers
 
 Skip this if you only assign servers yourself.
 
+During a clone Proxmox adds the guest to its pool only after the copy finishes.
+To verify the guest while the creation task holds its lock, the panel therefore
+needs read-only `VM.Audit` on `/vms`. This lets the token see metadata for all
+guests, not just the customer pool. The panel still filters customer access by
+assignment and guest identity. Do not enable self-service creation if you cannot
+grant this read-only access.
+
 ```bash
 # Clone and configure servers (CPU, memory, disk size, cloud-init, network)
-pveum role modify PanelCustomer --append 1 \
-  --privs "VM.Allocate VM.Clone VM.Config.CPU VM.Config.Memory VM.Config.Disk VM.Config.Cloudinit VM.Config.Options VM.Config.Network Datastore.AllocateSpace Datastore.Audit"
+pveum role add PanelGuestAudit --privs "VM.Audit"
+pveum acl modify /vms --users panel@pve --roles PanelGuestAudit
 
-# The templates customers can choose from live in their own pool
+pveum role modify PanelCustomer --append 1 \
+  --privs "VM.Allocate VM.Clone VM.Config.CPU VM.Config.Memory VM.Config.Disk VM.Config.Cloudinit VM.Config.Options VM.Config.Network"
+
+# The templates customers can choose from live in their own pool.
+# Give them only read and clone rights, not the customer role.
+pveum role add PanelTemplate --privs "VM.Audit VM.Clone"
 pveum pool add templates
 pveum pool modify templates --vms 9000,9001
-pveum acl modify /pool/templates --users panel@pve --roles PanelCustomer
+pveum acl modify /pool/templates --users panel@pve --roles PanelTemplate
 
-# The storage new disks are created on
-pveum acl modify /storage/VMStorage --users panel@pve --roles PanelCustomer
+# The storage new disks are created on: datastore rights only
+pveum role add PanelStorage --privs "Datastore.AllocateSpace Datastore.Audit"
+pveum acl modify /storage/VMStorage --users panel@pve --roles PanelStorage
 ```
 
 New servers are placed into the `customers` pool (`PVE_POOL`), so the panel's
@@ -93,7 +125,7 @@ pveum role add PanelImages --privs "Datastore.Audit"
 pveum acl modify /storage/local --users panel@pve --roles PanelImages
 
 # The storage container disks go to, if not already granted above
-pveum acl modify /storage/local-lvm --users panel@pve --roles PanelCustomer
+pveum acl modify /storage/local-lvm --users panel@pve --roles PanelStorage
 ```
 
 ## Guest agent commands: Windows, Tailscale, Windows updates, uploads
@@ -106,7 +138,6 @@ through the guest agent), when **Tailscale** is on (`TAILSCALE_ENABLED=true`), f
 ```bash
 # Proxmox VE 9
 pveum role modify PanelCustomer --append 1 --privs "VM.GuestAgent.Unrestricted"
-# Proxmox VE 8: VM.Monitor (already in the role if you used it for the basics)
 ```
 
 This lets the panel run commands and write files inside the customer servers through the
@@ -122,9 +153,9 @@ pveum role add PanelNetwork --privs "SDN.Audit SDN.Allocate SDN.Use"
 pveum acl modify /sdn --users panel@pve --roles PanelNetwork
 ```
 
-One rule on `/sdn` is enough: it is inherited by the zone (`/sdn/zones/panel`, from
-`SDN_ZONE`) and every customer VNet in it. That's why the setup check shows two lines
-for it:
+The `/sdn` rule is inherited by the zone (`/sdn/zones/panel`, from `SDN_ZONE`)
+and customer VNets. Depending on the Proxmox version and enabled features,
+other read permissions may also be needed. The setup check lists:
 
 | Setup check line | Needs | Used for |
 |---|---|---|
@@ -141,7 +172,7 @@ With `VPN_ENABLED=true`, the panel configures WireGuard on the gateway VM throug
 guest agent (replace `150` with its VMID, `VPN_GATEWAY_VMID`):
 
 ```bash
-# Proxmox VE 9 (on PVE 8: "VM.Audit VM.Monitor")
+# Proxmox VE 9
 pveum role add PanelGateway --privs "VM.Audit VM.GuestAgent.Unrestricted"
 pveum acl modify /vms/150 --users panel@pve --roles PanelGateway
 ```
@@ -167,14 +198,14 @@ pveum acl modify /storage/pbs --users panel@pve --roles PanelBackup
 ```
 
 A restore also creates the server's disks again, so the panel needs
-`Datastore.AllocateSpace` on the storage the server's disks are on (already the case if
-customers create servers).
+`Datastore.AllocateSpace` on the storage the server's disks are on (the
+`PanelStorage` role, already the case if customers create servers).
 
-## Optional: let the setup check see the firewall
+## Let the panel read the datacenter firewall
 
 Customer isolation only works while the **datacenter firewall** is on. Reading that
-setting needs `Sys.Audit` on `/`, which the panel doesn't otherwise need, so without it
-the setup check shows *Not checked* there. This right is read-only, and with
+setting needs `Sys.Audit` on `/`, so without it the setup check shows *Not checked*.
+Networking features may also require it. This right is read-only, and with
 `--propagate 0` it applies to `/` only, not to anything below it:
 
 ```bash
@@ -184,13 +215,14 @@ pveum acl modify / --users panel@pve --roles PanelAudit --propagate 0
 
 ## Check it
 
-Open **Setup check** in the admin interface. Every right listed above that a feature you
-use needs is checked there, with the exact command for anything missing. If Proxmox
-rejects an action with a permission error, the message names the missing privilege; add
-it to the role the same way (`pveum role modify <role> --append 1 --privs "<privilege>"`).
+Open **Setup check** in the admin interface. Review its findings and suggested
+commands; it cannot detect every missing or excessive permission. If Proxmox
+rejects an action, check the privilege and path before granting it. Test all
+enabled features with the dedicated account and review inherited ACLs.
 
-To see what the panel's user has right now:
+To see what the panel's user and token have right now:
 
 ```bash
 pveum user permissions panel@pve
+pveum user token permissions panel@pve panel
 ```
