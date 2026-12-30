@@ -630,7 +630,7 @@ function checkSecurity(c, ctx) {
         commands: ['openssl rand -base64 48'],
       });
   } else {
-    c.add('security', 'sec:jwt', 'ok', 'JWT_SECRET is long and random-looking');
+    c.add('security', 'sec:jwt', 'ok', 'JWT_SECRET meets the startup checks', 'Use a randomly generated secret. Its randomness cannot be checked here.');
   }
 
   const publicUrls = Object.values(config.oidc.publicUrl).filter(Boolean);
@@ -655,8 +655,12 @@ function checkSecurity(c, ctx) {
   } else if (!loopback && !inContainer) {
     c.add('security', 'sec:admin', 'warn', `The admin interface listens on ${config.adminHost}`,
       'Anyone who can reach that address gets the sign-in page of the administration.', { text: 'Use ADMIN_HOST=127.0.0.1 with an SSH tunnel, or restrict it with a firewall/VPN.' });
+  } else if (inContainer && !loopback) {
+    c.add('security', 'sec:admin', 'skipped', 'The panel cannot verify where Docker publishes the admin port',
+      'Check that Docker publishes port 3001 only on the host loopback or a private admin VPN, and keep untrusted containers off the panel network.');
   } else {
-    c.add('security', 'sec:admin', 'ok', 'The admin interface is not exposed', inContainer ? 'Inside a container: make sure port 3001 is only published on 127.0.0.1 of the host.' : '');
+    c.add('security', 'sec:admin', 'ok', 'The admin interface listens on loopback only',
+      'Check separately that no public reverse proxy forwards requests to this port.');
   }
 
   // A passkey doesn't stop a stolen password from being used: only 2FA (or no password sign-in) does
