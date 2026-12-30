@@ -49,6 +49,7 @@ test('an own logo in the branding folder replaces the built-in one', async () =>
     const logo = await fetch(`${base}/branding/logo.svg`);
     assert.equal(logo.status, 200);
     assert.match(logo.headers.get('content-security-policy'), /default-src 'none'.*sandbox/, 'no scripts, even in an SVG');
+    assert.equal(logo.headers.get('cache-control'), 'public, max-age=3600');
     assert.equal((await fetch(`${base}/branding/secret.txt`)).status, 404, 'only the fixed names are served');
     assert.equal((await fetch(`${base}/branding/logo.html`)).status, 404);
   }
