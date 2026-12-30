@@ -308,16 +308,19 @@ db.exec(`
   );
 `);
 
-// Background jobs don't survive a restart; don't leave servers stuck forever.
-db.exec(`
-  UPDATE vms SET state = 'failed', error = 'Setup was interrupted because the panel restarted'
-  WHERE state = 'creating';
-  UPDATE vms SET state = 'ready' WHERE state = 'deleting';
-  UPDATE tailscale SET state = 'failed', error = 'Interrupted because the panel restarted. Try again.'
-  WHERE state IN ('installing', 'disconnecting');
-  UPDATE users SET deletion_error = 'Interrupted because the panel restarted. Retry to continue.'
-  WHERE deleting = 1 AND deletion_error IS NULL;
-`);
+// Only the server should recover interrupted work. Maintenance commands also open
+// this database and may run while the server still owns these jobs.
+export function recoverInterruptedWork() {
+  db.exec(`
+    UPDATE vms SET state = 'failed', error = 'Setup was interrupted because the panel restarted'
+    WHERE state = 'creating';
+    UPDATE vms SET state = 'ready' WHERE state = 'deleting';
+    UPDATE tailscale SET state = 'failed', error = 'Interrupted because the panel restarted. Try again.'
+    WHERE state IN ('installing', 'disconnecting');
+    UPDATE users SET deletion_error = 'Interrupted because the panel restarted. Retry to continue.'
+    WHERE deleting = 1 AND deletion_error IS NULL;
+  `);
+}
 
 const insertAudit = db.prepare(
   'INSERT INTO audit_log (user_id, vmid, action, detail, ip) VALUES (?, ?, ?, ?, ?)'

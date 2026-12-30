@@ -8,7 +8,7 @@ import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
 
 import { config } from './config.js';
-import { db } from './db.js';
+import { db, recoverInterruptedWork } from './db.js';
 import { bootstrapAdmin } from './bootstrap.js';
 import { versionInfo, updateStatus } from './version.js';
 import { startExpiryScheduler } from './expiry.js';
@@ -164,6 +164,7 @@ const admin = await buildServer('admin', async (app) => {
 });
 
 admin.log.info(`pve-panel ${versionInfo.version}${versionInfo.commit ? ` (${versionInfo.commit.slice(0, 7)})` : ''}, Node ${process.version}`);
+recoverInterruptedWork();
 bootstrapAdmin(admin.log);
 startExpiryScheduler(admin.log);
 startUpdateTracker(admin.log);
