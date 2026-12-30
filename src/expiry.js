@@ -11,6 +11,7 @@
 import { db, audit } from './db.js';
 import { clusterGuests, guestPath, pve, waitTask } from './pve.js';
 import { destroyServer } from './cleanup.js';
+import { beginGuestOperation } from './backups.js';
 import {
   emailConfigured, sendMail, expiryReminderMessage, expiredMessage,
   finalWarningMessage, expiryDeletedMessage, expirySummaryMessage,
@@ -184,11 +185,16 @@ async function runOnce({ log, now = Date.now() } = {}) {
         if (!row.expired_at) {
           if (now >= exp) {
             // Expired: stop it (data stays), customer can no longer start it
-            const guest = guests.get(row.vmid);
-            if (guest && guest.status !== 'stopped') {
-              await waitTask(guest.node, await pve.post(`${guestPath(guest)}/status/stop`));
-            }
-            db.prepare('UPDATE vms SET expired_at = ? WHERE vmid = ?').run(new Date(now).toISOString(), row.vmid);
+            const release = beginGuestOperation(row.vmid);
+            try {
+              const current = db.prepare('SELECT * FROM vms WHERE vmid = ?').get(row.vmid);
+              if (!current || current.assignment_id !== row.assignment_id || current.lifecycle_id !== row.lifecycle_id) throw new Error('The server assignment or state has changed');
+              const guest = guests.get(row.vmid);
+              if (guest && guest.status !== 'stopped') {
+                await waitTask(guest.node, await pve.post(`${guestPath(guest)}/status/stop`));
+              }
+              db.prepare('UPDATE vms SET expired_at = ? WHERE vmid = ?').run(new Date(now).toISOString(), row.vmid);
+            } finally { release(); }
             const deleteAt = new Date(now + settings.graceDays * DAY).toISOString();
             if (await notify(row, expiredMessage(row, { deleteAt, willDelete: !!row.created_by_customer, canExtend: info.canExtend }))) sent.add('expired');
             save();

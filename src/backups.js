@@ -148,8 +148,69 @@ async function requireVisible(row, guest, volid) {
 
 // ---- What the customer's Backups tab shows ----------------------------------------------
 
-const lastJob = db.prepare('SELECT * FROM backup_jobs WHERE vmid = ? AND user_id = ? ORDER BY id DESC LIMIT 1');
+const lastJob = db.prepare('SELECT * FROM backup_jobs WHERE vmid = ? AND user_id = ? AND assignment_id = ? AND lifecycle_id = ? ORDER BY id DESC LIMIT 1');
 const activeJobFor = db.prepare("SELECT * FROM backup_jobs WHERE vmid = ? AND state IN ('queued', 'running') ORDER BY id LIMIT 1");
+const guestOperation = db.prepare('SELECT * FROM guest_operation_leases WHERE vmid = ?');
+
+// Panel-side exclusion only. Proxmox and SQLite cannot commit atomically;
+// direct Proxmox changes and other panel instances require external coordination.
+export function assertNoBackupRestore(vmid) {
+  if (activeJobFor.get(vmid) || guestOperation.get(vmid)) throw new BackupError(409, 'A backup or server operation is already running. Wait until it has finished.');
+}
+
+export function beginGuestOperation(vmid) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    assertNoBackupRestore(vmid);
+    db.prepare('INSERT INTO guest_operation_leases (vmid) VALUES (?)').run(vmid);
+    db.exec('COMMIT');
+  } catch (err) { db.exec('ROLLBACK'); throw err; }
+  return () => db.prepare('DELETE FROM guest_operation_leases WHERE vmid = ?').run(vmid);
+}
+
+export function trackGuestOperation(vmid, node, upid) {
+  db.prepare('UPDATE guest_operation_leases SET node = ?, upid = ? WHERE vmid = ?').run(node, upid, vmid);
+}
+
+// An interrupted request with no task ID has an unknown outcome and stays
+// blocked for operator review. Known tasks are followed before releasing.
+function resumeGuestOperations(log) {
+  for (const lease of db.prepare('SELECT * FROM guest_operation_leases WHERE upid IS NOT NULL').all()) {
+    waitTask(lease.node, lease.upid, TASK_TIMEOUT).then(
+      () => db.prepare('DELETE FROM guest_operation_leases WHERE vmid = ? AND upid = ?').run(lease.vmid, lease.upid),
+      (err) => {
+        if (/^Proxmox task failed:/.test(err.message)) db.prepare('DELETE FROM guest_operation_leases WHERE vmid = ? AND upid = ?').run(lease.vmid, lease.upid);
+        else log?.warn(`Server ${lease.vmid} task status is unknown: ${err.message}`);
+      },
+    );
+  }
+}
+
+function assertCurrent(row, { schedules = false, storage = null } = {}) {
+  const current = db.prepare('SELECT v.*, u.deleting FROM vms v JOIN users u ON u.id = v.user_id WHERE v.vmid = ?').get(row.vmid);
+  if (!row.assignment_id || !row.lifecycle_id || !current || current.user_id !== row.user_id
+      || current.assignment_id !== row.assignment_id || current.lifecycle_id !== row.lifecycle_id
+      || current.state !== 'ready' || current.deleting) {
+    throw new BackupError(409, 'The server assignment or state has changed. Try again.');
+  }
+  const settings = backupSettings();
+  if (!backupsAvailableFor(row.user_id) || (schedules && !settings.schedules) || (storage && storage !== settings.storage)) {
+    throw new BackupError(403, 'Backups are no longer available for this server.');
+  }
+  return current;
+}
+
+function checkJob(job) {
+  const row = assertCurrent(job, { schedules: job.kind === 'scheduled', storage: job.storage });
+  if (!job.storage) throw new BackupError(409, 'This older job cannot be safely resumed.');
+  if (job.kind === 'scheduled') {
+    const schedule = db.prepare('SELECT * FROM backup_schedules WHERE vmid = ?').get(job.vmid);
+    if (!schedule || schedule.user_id !== job.user_id || schedule.assignment_id !== job.assignment_id) {
+      throw new BackupError(409, 'The backup schedule has changed.');
+    }
+  }
+  return row;
+}
 
 function presentJob(j) {
   if (!j) return null;
@@ -179,7 +240,8 @@ export async function backupInfo(row, guest) {
   } catch (err) {
     error = err instanceof PveError ? `The backup storage can't be read right now (${err.message}).` : err.message;
   }
-  const schedule = db.prepare('SELECT * FROM backup_schedules WHERE vmid = ?').get(row.vmid);
+  assertCurrent(row);
+  const schedule = db.prepare('SELECT * FROM backup_schedules WHERE vmid = ? AND user_id = ? AND assignment_id = ?').get(row.vmid, row.user_id, row.assignment_id);
   return {
     available: true,
     max,
@@ -188,7 +250,7 @@ export async function backupInfo(row, guest) {
     restore: ['qemu', 'lxc'].includes(guest.type),
     schedulesAllowed: s.schedules,
     schedule: s.schedules ? presentSchedule(schedule) : null,
-    job: presentJob(activeJobFor.get(row.vmid) ?? lastJob.get(row.vmid, row.user_id)),
+    job: presentJob(lastJob.get(row.vmid, row.user_id, row.assignment_id, row.lifecycle_id)),
     backups,
     error,
   };
@@ -197,16 +259,25 @@ export async function backupInfo(row, guest) {
 // ---- Starting backups and restores ----------------------------------------------------
 
 function busyCheck(vmid) {
-  if (activeJobFor.get(vmid)) throw new BackupError(409, 'A backup or restore of this server is already running. Wait until it has finished.');
+  assertNoBackupRestore(vmid);
 }
 
 function insertJob(row, action, kind, options = null) {
-  busyCheck(row.vmid); // again, right before queuing: no await between this check and the insert
-  const r = db.prepare(`
-    INSERT INTO backup_jobs (vmid, user_id, action, kind, options, state, step)
-    VALUES (?, ?, ?, ?, ?, 'queued', 'Waiting for other backups to finish')
-  `).run(row.vmid, row.user_id, action, kind, options ? JSON.stringify(options) : null);
-  const id = Number(r.lastInsertRowid);
+  // The reservation and competing lifecycle leases use the same SQLite write
+  // lock, including when a CLI process is assigning a server.
+  db.exec('BEGIN IMMEDIATE');
+  let id;
+  try {
+    assertCurrent(row, { schedules: kind === 'scheduled' });
+    busyCheck(row.vmid);
+    if (action === 'restore' && activeWindowsUpdate(row.vmid)) throw new BackupError(409, 'Windows updates are being installed.');
+    const r = db.prepare(`
+      INSERT INTO backup_jobs (vmid, user_id, action, kind, options, state, step, assignment_id, lifecycle_id, storage)
+      VALUES (?, ?, ?, ?, ?, 'queued', 'Waiting for other backups to finish', ?, ?, ?)
+    `).run(row.vmid, row.user_id, action, kind, options ? JSON.stringify(options) : null, row.assignment_id, row.lifecycle_id, backupSettings().storage);
+    id = Number(r.lastInsertRowid);
+    db.exec('COMMIT');
+  } catch (err) { db.exec('ROLLBACK'); throw err; }
   enqueue(id);
   return presentJob(db.prepare('SELECT * FROM backup_jobs WHERE id = ?').get(id));
 }
@@ -235,12 +306,7 @@ function parseConfig(text) {
   return cfg;
 }
 
-export async function startRestore(req, row, guest, { volid, backupFirst = true, start = null }) {
-  if (!backupsAvailableFor(row.user_id)) throw new BackupError(403, 'Backups are not available for your account');
-  busyCheck(row.vmid);
-  if (activeWindowsUpdate(row.vmid)) throw new BackupError(409, 'Windows updates are being installed. Restore after they have finished.');
-  await requireVisible(row, guest, volid);
-
+async function checkRestorePlan(row, guest, volid) {
   // Within the plan: the restored size replaces the current one
   if (row.created_by_customer) {
     const [backupCfg, currentCfg] = await Promise.all([
@@ -252,8 +318,10 @@ export async function startRestore(req, row, guest, { volid, backupFirst = true,
     });
     const account = db.prepare('SELECT * FROM users WHERE id = ?').get(row.user_id);
     if (account?.can_create) {
-      const limits = limitsOf(account);
       const usage = await usageOf(row.user_id);
+      const currentAccount = db.prepare('SELECT * FROM users WHERE id = ?').get(row.user_id);
+      if (!currentAccount?.can_create) return;
+      const limits = limitsOf(currentAccount);
       const [b, cur] = [size(backupCfg), size(currentCfg)];
       const over = [];
       if (usage.cores - cur.cores + b.cores > limits.cores) over.push('CPU cores');
@@ -265,6 +333,15 @@ export async function startRestore(req, row, guest, { volid, backupFirst = true,
       }
     }
   }
+}
+
+export async function startRestore(req, row, guest, { volid, backupFirst = true, start = null }) {
+  if (!backupsAvailableFor(row.user_id)) throw new BackupError(403, 'Backups are not available for your account');
+  busyCheck(row.vmid);
+  if (activeWindowsUpdate(row.vmid)) throw new BackupError(409, 'Windows updates are being installed. Restore after they have finished.');
+  await requireVisible(row, guest, volid);
+
+  await checkRestorePlan(row, guest, volid);
 
   if (backupFirst) {
     const used = (await visibleBackups(row, guest)).filter((b) => b.kind !== 'provider').length;
@@ -278,17 +355,28 @@ export async function startRestore(req, row, guest, { volid, backupFirst = true,
 }
 
 export async function deleteBackup(req, row, guest, volid) {
-  const b = await requireVisible(row, guest, volid);
-  if (!b.deletable) {
-    throw new BackupError(403, b.protected ? 'This backup is protected.' : 'This backup was made by your provider and can\'t be deleted here.');
-  }
-  busyCheck(row.vmid);
-  await removeVolume(guest.node, backupSettings().storage, volid);
-  audit(req, row.vmid, 'backup_delete', { backup: volid });
+  const release = beginGuestOperation(row.vmid);
+  let uncertain = false;
+  try {
+    const storage = backupSettings().storage;
+    const b = await requireVisible(row, guest, volid);
+    if (!b.deletable) {
+      throw new BackupError(403, b.protected ? 'This backup is protected.' : 'This backup was made by your provider and can\'t be deleted here.');
+    }
+    assertCurrent(row, { storage });
+    uncertain = true;
+    await removeVolume(guest.node, storage, volid, (upid) => trackGuestOperation(row.vmid, guest.node, upid ?? null));
+    uncertain = false;
+    audit(req, row.vmid, 'backup_delete', { backup: volid });
+  } catch (err) {
+    if (/^Proxmox task failed:/.test(err.message) || (err.statusCode >= 400 && err.statusCode < 500)) uncertain = false;
+    throw err;
+  } finally { if (!uncertain) release(); }
 }
 
-async function removeVolume(node, storage, volid) {
+async function removeVolume(node, storage, volid, onTask = () => {}) {
   const upid = await pve.del(`${contentPath(node, storage)}/${encodeURIComponent(volid)}`);
+  onTask(upid);
   await waitTask(node, upid, 600_000);
   db.prepare('DELETE FROM backups WHERE volid = ?').run(volid);
 }
@@ -308,6 +396,7 @@ export function nextRun(s, from = Date.now()) {
 }
 
 export function setSchedule(req, row, input) {
+  assertCurrent(row, { schedules: true });
   const s = backupSettings();
   if (!backupsAvailableFor(row.user_id) || !s.schedules) throw new BackupError(403, 'Automatic backups are not available for your account');
   if (input.frequency === 'off') {
@@ -323,11 +412,11 @@ export function setSchedule(req, row, input) {
     hour: input.hour, minute: input.minute, keep: input.keep,
   };
   db.prepare(`
-    INSERT INTO backup_schedules (vmid, user_id, frequency, weekday, hour, minute, keep, next_run_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO backup_schedules (vmid, user_id, frequency, weekday, hour, minute, keep, next_run_at, assignment_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(vmid) DO UPDATE SET user_id = excluded.user_id, frequency = excluded.frequency, weekday = excluded.weekday,
-      hour = excluded.hour, minute = excluded.minute, keep = excluded.keep, next_run_at = excluded.next_run_at, last_error = NULL
-  `).run(row.vmid, row.user_id, sched.frequency, sched.weekday, sched.hour, sched.minute, sched.keep, nextRun(sched));
+      hour = excluded.hour, minute = excluded.minute, keep = excluded.keep, next_run_at = excluded.next_run_at, assignment_id = excluded.assignment_id, last_error = NULL
+  `).run(row.vmid, row.user_id, sched.frequency, sched.weekday, sched.hour, sched.minute, sched.keep, nextRun(sched), row.assignment_id);
   audit(req, row.vmid, 'backup_schedule', sched);
   return presentSchedule(db.prepare('SELECT * FROM backup_schedules WHERE vmid = ?').get(row.vmid));
 }
@@ -335,14 +424,14 @@ export function setSchedule(req, row, input) {
 async function schedulerTick(log) {
   const s = backupSettings();
   const due = db.prepare(`
-    SELECT b.*, v.state AS vm_state, v.user_id AS owner FROM backup_schedules b JOIN vms v ON v.vmid = b.vmid
+    SELECT b.*, v.state AS vm_state, v.user_id AS owner, v.assignment_id AS current_assignment, u.deleting FROM backup_schedules b JOIN vms v ON v.vmid = b.vmid JOIN users u ON u.id = v.user_id
     WHERE b.next_run_at <= ?`).all(new Date().toISOString());
   for (const sch of due) {
     const advance = (error = null) => db.prepare('UPDATE backup_schedules SET next_run_at = ?, last_run_at = ?, last_error = COALESCE(?, last_error) WHERE vmid = ?')
       .run(nextRun(sch), new Date().toISOString(), error, sch.vmid);
-    if (sch.owner !== sch.user_id) { db.prepare('DELETE FROM backup_schedules WHERE vmid = ?').run(sch.vmid); continue; }
-    if (!s.schedules || !backupsAvailableFor(sch.user_id) || sch.vm_state !== 'ready') { advance(); continue; }
-    if (activeJobFor.get(sch.vmid)) { advance('Skipped: another backup or restore was running'); continue; }
+    if (sch.owner !== sch.user_id || !sch.assignment_id || sch.assignment_id !== sch.current_assignment) { db.prepare('DELETE FROM backup_schedules WHERE vmid = ?').run(sch.vmid); continue; }
+    if (!s.schedules || !backupsAvailableFor(sch.user_id) || sch.vm_state !== 'ready' || sch.deleting) { advance(); continue; }
+    if (activeJobFor.get(sch.vmid) || guestOperation.get(sch.vmid)) { advance('Skipped: another backup or restore was running'); continue; }
     advance();
     const row = db.prepare('SELECT * FROM vms WHERE vmid = ?').get(sch.vmid);
     insertJob(row, 'backup', 'scheduled');
@@ -375,17 +464,19 @@ const setJob = (id, fields) => {
 
 async function locate(vmid) {
   const guest = (await clusterGuests(true)).get(vmid);
-  if (!guest) throw new Error('The server no longer exists in Proxmox');
+  if (!guest || guest.template) throw new Error('The server no longer exists in Proxmox');
   return guest;
 }
 
 /** Runs vzdump and records the new backup; returns its volume ID. */
 async function backupNow(job, guest, kind, resumeUpid = null) {
+  checkJob(job);
   const s = backupSettings();
   const startedSec = Math.floor(Date.parse(job.started_at) / 1000) - 60;
   let upid = resumeUpid;
   if (!upid) {
     setJob(job.id, { state: 'running', step: kind === 'before-restore' ? 'Backing up the current state' : 'Backing up', node: guest.node });
+    checkJob(job);
     upid = await pve.post(`/nodes/${encodeURIComponent(guest.node)}/vzdump`, {
       vmid: guest.vmid, storage: s.storage, mode: 'snapshot', remove: 0,
       'notes-template': `PVE Panel: {{guestname}} (${kind})`,
@@ -393,8 +484,10 @@ async function backupNow(job, guest, kind, resumeUpid = null) {
     setJob(job.id, { upid });
   }
   await waitTask(guest.node, upid, TASK_TIMEOUT);
+  checkJob(job);
   const known = new Set(db.prepare('SELECT volid FROM backups').all().map((b) => b.volid));
   const items = await pve.get(contentPath(guest.node, s.storage), { content: 'backup', vmid: guest.vmid });
+  checkJob(job);
   const fresh = items.filter((i) => Number(i.vmid) === guest.vmid && Number(i.ctime) >= startedSec && !known.has(i.volid))
     .sort((a, b) => Number(b.ctime) - Number(a.ctime))[0];
   if (!fresh) throw new Error('The backup finished, but it can\'t be found on the backup storage');
@@ -405,13 +498,23 @@ async function backupNow(job, guest, kind, resumeUpid = null) {
 
 /** Scheduled backups: keep only the newest N automatic ones. */
 async function rotate(job, guest) {
-  const sch = db.prepare('SELECT keep FROM backup_schedules WHERE vmid = ?').get(job.vmid);
+  checkJob(job);
+  const sch = db.prepare('SELECT keep FROM backup_schedules WHERE vmid = ? AND user_id = ? AND assignment_id = ?').get(job.vmid, job.user_id, job.assignment_id);
   if (!sch) return;
   const s = backupSettings();
   const auto = db.prepare("SELECT volid FROM backups WHERE vmid = ? AND user_id = ? AND storage = ? AND kind = 'scheduled' ORDER BY created_at DESC, volid DESC")
     .all(job.vmid, job.user_id, s.storage);
   for (const old of auto.slice(sch.keep)) {
-    try { await removeVolume(guest.node, s.storage, old.volid); } catch (err) { logger?.warn(`Rotating ${old.volid}: ${err.message}`); }
+    checkJob(job);
+    setJob(job.id, { step: 'Rotating backups', node: guest.node, upid: null });
+    try {
+      await removeVolume(guest.node, s.storage, old.volid, (upid) => setJob(job.id, { upid }));
+      setJob(job.id, { upid: null });
+    } catch (err) {
+      if (!(err.statusCode >= 400 && err.statusCode < 500) && !/^Proxmox task failed:/.test(err.message)) throw err;
+      setJob(job.id, { upid: null });
+      logger?.warn(`Rotating ${old.volid}: ${err.message}`);
+    }
   }
 }
 
@@ -420,12 +523,35 @@ async function runJob(id, { resume = false } = {}) {
   if (!job || !['queued', 'running'].includes(job.state)) return;
   const actor = { account: { id: job.user_id }, ip: 'backup' };
   try {
+    // Reserve synchronously before the first await. An old or stale running task
+    // must still be followed before releasing the barrier.
+    if (resume && job.upid) {
+      // Even if authorization was revoked, do not release the barrier until
+      // the task already submitted to Proxmox is known to have stopped.
+      await waitTask(job.node, job.upid, TASK_TIMEOUT);
+      checkJob(job);
+      if (guestOperation.get(job.vmid)) throw new BackupError(409, 'Another server operation is in progress.');
+      if ((job.action === 'restore' && job.step !== 'Restoring') || (job.action === 'backup' && job.step !== 'Backing up')) {
+        throw new BackupError(409, 'The job was interrupted. Check the server and try again.');
+      }
+    } else {
+      checkJob(job);
+      if (guestOperation.get(job.vmid)) throw new BackupError(409, 'Another server operation is in progress.');
+      setJob(id, { state: 'running' });
+    }
     const guest = await locate(job.vmid);
+    checkJob(job);
+    if (guest.type !== db.prepare('SELECT type FROM vms WHERE vmid = ?').get(job.vmid)?.type) throw new Error('The server type has changed.');
     if (job.action === 'backup') {
+      if (!resume && job.kind === 'manual') {
+        const used = (await visibleBackups(checkJob(job), guest)).filter((b) => b.kind !== 'provider').length;
+        checkJob(job);
+        if (used >= maxBackupsFor(job.user_id)) throw new BackupError(409, 'No room for another backup.');
+      }
       const volid = await backupNow(job, guest, job.kind, resume ? job.upid : null);
       if (job.kind === 'scheduled') {
         await rotate(job, guest);
-        db.prepare('UPDATE backup_schedules SET last_error = NULL WHERE vmid = ?').run(job.vmid);
+        db.prepare('UPDATE backup_schedules SET last_error = NULL WHERE vmid = ? AND user_id = ? AND assignment_id = ?').run(job.vmid, job.user_id, job.assignment_id);
       }
       setJob(id, { state: 'done', step: null, volid, finished_at: new Date().toISOString() });
       audit(actor, job.vmid, 'backup_created', { backup: volid, kind: job.kind });
@@ -434,24 +560,45 @@ async function runJob(id, { resume = false } = {}) {
 
     // restore
     const opt = JSON.parse(job.options);
+    const row = checkJob(job);
+    if (activeWindowsUpdate(job.vmid)) throw new BackupError(409, 'Windows updates are being installed.');
+    if (!(resume && job.step === 'Restoring' && job.upid)) {
+      await requireVisible(row, guest, opt.volid);
+      await checkRestorePlan(row, guest, opt.volid);
+    }
+    checkJob(job);
     const path = guestPath(guest);
     if (!(resume && job.step === 'Restoring' && job.upid)) {
       if (opt.backupFirst) {
+        const used = (await visibleBackups(checkJob(job), guest)).filter((b) => b.kind !== 'provider').length;
+        checkJob(job);
+        if (used >= maxBackupsFor(job.user_id)) throw new BackupError(409, 'No room for a backup of the current state.');
         await backupNow(job, guest, 'before-restore');
+        setJob(id, { upid: null });
         job = db.prepare('SELECT * FROM backup_jobs WHERE id = ?').get(id);
       }
+      await checkRestorePlan(checkJob(job), guest, opt.volid);
+      checkJob(job);
       const live = await pve.get(`${path}/status/current`);
+      checkJob(job);
       if (live.status !== 'stopped') {
-        setJob(id, { state: 'running', step: 'Stopping the server' });
-        await waitTask(guest.node, await pve.post(`${path}/status/stop`), 600_000);
+        setJob(id, { state: 'running', step: 'Stopping the server', node: guest.node, upid: null });
+        const stopUpid = await pve.post(`${path}/status/stop`);
+        setJob(id, { upid: stopUpid });
+        await waitTask(guest.node, stopUpid, 600_000);
+        setJob(id, { upid: null });
       }
-      setJob(id, { state: 'running', step: 'Restoring', node: guest.node });
+      await requireVisible(checkJob(job), guest, opt.volid);
+      await checkRestorePlan(checkJob(job), guest, opt.volid);
+      checkJob(job);
+      setJob(id, { state: 'running', step: 'Restoring', node: guest.node, upid: null });
       // force=1 replaces the existing server (disks included); its pool membership,
       // permissions and VM ID stay. unique is off, so the MAC address stays too.
       let upid;
       if (guest.type === 'lxc') {
         // A container's disk goes back to the storage it is on now
         const storage = String((await pve.get(`${path}/config`)).rootfs ?? '').split(':')[0] || undefined;
+        checkJob(job);
         upid = await pve.post(`/nodes/${encodeURIComponent(guest.node)}/lxc`, {
           vmid: job.vmid, ostemplate: opt.volid, restore: 1, force: 1, storage,
         });
@@ -463,6 +610,7 @@ async function runJob(id, { resume = false } = {}) {
     }
     await waitTask(guest.node, job.upid, TASK_TIMEOUT);
     invalidateGuestCache();
+    checkJob(job);
 
     // The backup may be older than today's isolation rules: put them back
     const net = config.network.enabled ? networkOf(job.user_id) : null;
@@ -475,15 +623,23 @@ async function runJob(id, { resume = false } = {}) {
       }
     }
     if (opt.start) {
-      setJob(id, { step: 'Starting the server' });
-      await waitTask(guest.node, await pve.post(`${path}/status/start`), 600_000);
+      if (checkJob(job).expired_at) throw new BackupError(403, 'This server has expired. Extend it before starting it.');
+      setJob(id, { step: 'Starting the server', node: guest.node, upid: null });
+      const startUpid = await pve.post(`${path}/status/start`);
+      setJob(id, { upid: startUpid });
+      await waitTask(guest.node, startUpid, 600_000);
     }
     setJob(id, { state: 'done', step: null, finished_at: new Date().toISOString() });
     audit(actor, job.vmid, 'backup_restored', { backup: opt.volid });
   } catch (err) {
     const message = String(err.message || err).slice(0, 500);
+    const latest = db.prepare('SELECT * FROM backup_jobs WHERE id = ?').get(id);
+    if (!/^Proxmox task failed:/.test(message) && ((err instanceof PveError && (latest?.upid || err.statusCode >= 500)) || message === 'Proxmox task did not finish in time')) {
+      setJob(id, { state: 'running', error: 'Task status is unknown. Restart the panel to check it again.' });
+      return;
+    }
     setJob(id, { state: 'failed', step: null, error: message, finished_at: new Date().toISOString() });
-    if (job.kind === 'scheduled') db.prepare('UPDATE backup_schedules SET last_error = ? WHERE vmid = ?').run(message, job.vmid);
+    if (job.kind === 'scheduled') db.prepare('UPDATE backup_schedules SET last_error = ? WHERE vmid = ? AND user_id = ? AND assignment_id = ?').run(message, job.vmid, job.user_id, job.assignment_id);
     audit(actor, job.vmid, job.action === 'restore' ? 'backup_restore_failed' : 'backup_failed', { error: message });
   }
 }
@@ -493,11 +649,11 @@ function resumeJobs(log) {
   const open = db.prepare("SELECT * FROM backup_jobs WHERE state IN ('queued', 'running') ORDER BY id").all();
   for (const j of open) {
     if (j.state === 'queued') { enqueue(j.id); continue; }
-    if (j.upid && (j.action === 'backup' || j.step === 'Restoring')) {
+    if (j.upid) {
       active += 1;
       runJob(j.id, { resume: true }).finally(() => { active -= 1; pump(); });
     } else {
-      setJob(j.id, { state: 'failed', step: null, error: 'Interrupted because the panel restarted. Check the server and try again.', finished_at: new Date().toISOString() });
+      setJob(j.id, { error: 'Interrupted with an unknown task status. An administrator must check the server.' });
     }
   }
   if (open.length) log.info(`Backups: ${open.length} job(s) resumed after the restart`);
@@ -505,6 +661,7 @@ function resumeJobs(log) {
 
 export function startBackupScheduler(log) {
   logger = log;
+  resumeGuestOperations(log);
   resumeJobs(log);
   const every = Math.max(1, Number(process.env.BACKUP_TICK_SECONDS) || 60) * 1000;
   setInterval(() => schedulerTick(log).catch((err) => log.warn(`Backup schedule: ${err.message}`)), every).unref();

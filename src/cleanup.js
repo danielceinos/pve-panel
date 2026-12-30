@@ -5,7 +5,7 @@ import { config } from './config.js';
 import { pve, clusterGuests, guestPath, waitTask, invalidateGuestCache } from './pve.js';
 import { removeNetwork, guestsUsingVnet } from './network.js';
 import { syncGateway } from './vpn.js';
-import { forgetServerBackups } from './backups.js';
+import { forgetServerBackups, assertNoBackupRestore, beginGuestOperation, trackGuestOperation } from './backups.js';
 
 export class CleanupError extends Error {
   constructor(status, message) {
@@ -25,22 +25,39 @@ export function isProtected(vmid, guest) {
  * removes it from the panel. Resolves when Proxmox has finished.
  */
 export async function destroyServer(actor, vmid) {
-  const guest = (await clusterGuests(true)).get(vmid);
-  if (isProtected(vmid, guest)) throw new CleanupError(403, `Server ${vmid} is protected and can't be deleted here`);
+  const release = beginGuestOperation(vmid);
+  let guest;
+  let uncertain = false;
+  try {
+    guest = (await clusterGuests(true)).get(vmid);
+    if (isProtected(vmid, guest)) throw new CleanupError(403, `Server ${vmid} is protected and can't be deleted here`);
 
-  if (guest) {
-    const path = guestPath(guest);
     db.prepare("UPDATE vms SET state = 'deleting' WHERE vmid = ?").run(vmid);
-    if (guest.status !== 'stopped') {
-      await waitTask(guest.node, await pve.post(`${path}/status/stop`));
+    if (guest) {
+      const path = guestPath(guest);
+      if (guest.status !== 'stopped') {
+        uncertain = true;
+        const stopUpid = await pve.post(`${path}/status/stop`);
+        trackGuestOperation(vmid, guest.node, stopUpid ?? null);
+        await waitTask(guest.node, stopUpid);
+        uncertain = false;
+      }
+      uncertain = true;
+      trackGuestOperation(vmid, guest.node, null);
+      const deleteUpid = await pve.del(path, { purge: 1, 'destroy-unreferenced-disks': 1 });
+      trackGuestOperation(vmid, guest.node, deleteUpid ?? null);
+      await waitTask(guest.node, deleteUpid);
+      uncertain = false;
     }
-    await waitTask(guest.node, await pve.del(path, { purge: 1, 'destroy-unreferenced-disks': 1 }));
-  }
-  db.prepare('DELETE FROM vms WHERE vmid = ?').run(vmid);
-  db.prepare('DELETE FROM tasks WHERE vmid = ?').run(vmid);
-  invalidateGuestCache();
-  await forgetServerBackups(vmid, guest?.node);
-  audit(actor, vmid, 'admin_server_deleted', { name: guest?.name ?? null });
+    db.prepare('DELETE FROM vms WHERE vmid = ?').run(vmid);
+    db.prepare('DELETE FROM tasks WHERE vmid = ?').run(vmid);
+    invalidateGuestCache();
+    await forgetServerBackups(vmid, guest?.node);
+    audit(actor, vmid, 'admin_server_deleted', { name: guest?.name ?? null });
+  } catch (err) {
+    if (/^Proxmox task failed:/.test(err.message) || (err.statusCode >= 400 && err.statusCode < 500)) uncertain = false;
+    throw err;
+  } finally { if (!uncertain) release(); }
 }
 
 /** What deleting this customer would remove (for the confirmation dialog). */
@@ -82,7 +99,12 @@ export function startCustomerDeletion(req, userId, { keepAssigned = false, keepN
   if (!user) throw new CleanupError(404, 'User not found');
   if (user.deleting && !user.deletion_error) throw new CleanupError(409, 'This customer is already being deleted');
 
-  db.prepare('UPDATE users SET deleting = 1, deletion_error = NULL WHERE id = ?').run(userId);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const { vmid } of db.prepare('SELECT vmid FROM vms WHERE user_id = ?').all(userId)) assertNoBackupRestore(vmid);
+    db.prepare('UPDATE users SET deleting = 1, deletion_error = NULL WHERE id = ?').run(userId);
+    db.exec('COMMIT');
+  } catch (err) { db.exec('ROLLBACK'); throw err; }
   audit(req, null, 'admin_user_delete_started', { email: user.email, keepAssigned, keepNetwork });
   const actor = { account: { id: req.account.id }, ip: req.ip };
 

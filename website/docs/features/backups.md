@@ -84,7 +84,14 @@ The [Setup check](../administration/setup-check) shows which of these rights are
 - Restoring replaces the server including its snapshots. The panel puts the network
   isolation rules back afterwards, even if the backup is older than them.
 - At most two backups run at the same time (`BACKUP_PARALLEL` in `.env`); others wait.
-  Jobs survive a restart of the panel.
+  Jobs survive a restart of the panel. A job is checked against the current owner,
+  server state and backup access before it runs. Older jobs that lack these details
+  cannot safely resume. Older automatic schedules must be set up again.
+- The panel blocks changes to a server while its backup or restore is running.
+  If the panel cannot tell whether a Proxmox task finished, it keeps the server
+  blocked for an administrator to check. A restart retries known task IDs.
+  Proxmox and the panel database do not share a transaction: changes made directly
+  in Proxmox, or by another service, are outside this protection.
 - The first **Browse files** on a backup takes up to a minute: Proxmox starts a small
   helper VM to read it.
 - Restoring is supported for VMs, not for containers (LXC).

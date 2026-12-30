@@ -2,7 +2,7 @@ import { Readable } from 'node:stream';
 import { db, audit } from '../db.js';
 import { config } from '../config.js';
 import {
-  pve, clusterGuests, locateGuest, guestPath, invalidateGuestCache, bootDiskKey, diskSizeGb,
+  pve, clusterGuests, locateGuest, guestPath, invalidateGuestCache, bootDiskKey, diskSizeGb, waitTask,
 } from '../pve.js';
 import {
   limitsOf, usageOf, offeredTemplates, createServer, deleteServer, reinstallServer, resizeServer,
@@ -15,7 +15,7 @@ import { containerIps } from '../containers.js';
 import { expiryInfo, expirySettings, customerExtend } from '../expiry.js';
 import { updateInfo, startUpdates, refreshForServer } from '../winupdate.js';
 import {
-  backupInfo, backupsAvailableFor, startBackup, startRestore, deleteBackup, setSchedule, listFiles, downloadFile,
+  backupInfo, backupsAvailableFor, startBackup, startRestore, deleteBackup, setSchedule, listFiles, downloadFile, beginGuestOperation, trackGuestOperation,
 } from '../backups.js';
 
 const ownedByUser = db.prepare('SELECT * FROM vms WHERE vmid = ? AND user_id = ?');
@@ -60,6 +60,23 @@ async function ownedGuest(req) {
   }
   const guest = await locateGuest(vmid);
   return { row, guest, path: guestPath(guest) };
+}
+
+// Keep the panel-side barrier until the Proxmox task has ended.
+async function guardedTask(guest, start) {
+  const release = beginGuestOperation(guest.vmid);
+  let submitted = false;
+  try {
+    const upid = await start();
+    submitted = true;
+    trackGuestOperation(guest.vmid, guest.node, upid ?? null);
+    await waitTask(guest.node, upid);
+    release();
+    return upid;
+  } catch (err) {
+    if ((!submitted && !(err.statusCode >= 500)) || /^Proxmox task failed:/.test(err.message)) release();
+    throw err;
+  }
 }
 
 function recordTask(req, guest, upid, action) {
@@ -265,7 +282,9 @@ export default async function vmRoutes(app) {
     const vmid = Number(req.params.vmid);
     const row = Number.isInteger(vmid) ? ownedByUser.get(vmid, req.account.id) : null;
     if (!row) throw notFound();
-    return reply.code(202).send(await startUpdates(req, row, req.body));
+    const release = beginGuestOperation(row.vmid);
+    try { return reply.code(202).send(await startUpdates(req, row, req.body)); }
+    finally { release(); }
   });
 
   // The customer's one self-service extension (if allowed for them)
@@ -481,7 +500,7 @@ export default async function vmRoutes(app) {
     if (row.expired_at && ['start', 'reboot'].includes(action)) {
       return reply.code(403).send({ error: 'This server has expired. Extend it to use it again.' });
     }
-    const upid = await pve.post(`${path}/status/${action}`);
+    const upid = await guardedTask(guest, () => pve.post(`${path}/status/${action}`));
     return recordTask(req, guest, upid, `power_${action}`);
   });
 
@@ -541,39 +560,39 @@ export default async function vmRoutes(app) {
         error: 'Snapshot names start with a letter and use only letters, numbers, - and _ (2–40 characters)',
       });
     }
-    const existing = (await pve.get(`${path}/snapshot`)).filter((s) => s.name !== 'current');
-    if (existing.length >= config.limits.maxSnapshots) {
-      return reply.code(409).send({
-        error: `Your plan allows ${config.limits.maxSnapshots} snapshots. Delete one to create another.`,
-      });
-    }
-    // Saving RAM (vmstate) only exists for VMs and needs a running VM. It also
-    // skips the guest-agent filesystem freeze, which can hang on some guests
-    // (e.g. Windows VSS). The state file uses disk space equal to the used RAM.
-    const params = { snapname: name, description };
-    if (includeRam) {
-      // Live status, not the few-seconds cache: the server may have just been started.
-      const live = guest.type === 'qemu' ? (await pve.get(`${path}/status/current`)).status : null;
-      if (live !== 'running') {
-        return reply.code(400).send({ error: 'RAM can only be included for a running VM' });
+    const upid = await guardedTask(guest, async () => {
+      const existing = (await pve.get(`${path}/snapshot`)).filter((s) => s.name !== 'current');
+      if (existing.length >= config.limits.maxSnapshots) {
+        throw Object.assign(new Error(`Your plan allows ${config.limits.maxSnapshots} snapshots. Delete one to create another.`), { statusCode: 409 });
       }
-      params.vmstate = 1;
-    }
-    const upid = await pve.post(`${path}/snapshot`, params);
+      // Saving RAM (vmstate) only exists for VMs and needs a running VM. It also
+      // skips the guest-agent filesystem freeze, which can hang on some guests
+      // (e.g. Windows VSS). The state file uses disk space equal to the used RAM.
+      const params = { snapname: name, description };
+      if (includeRam) {
+        // Live status, not the few-seconds cache: the server may have just been started.
+        const live = guest.type === 'qemu' ? (await pve.get(`${path}/status/current`)).status : null;
+        if (live !== 'running') {
+          throw Object.assign(new Error('RAM can only be included for a running VM'), { statusCode: 400 });
+        }
+        params.vmstate = 1;
+      }
+      return pve.post(`${path}/snapshot`, params);
+    });
     return recordTask(req, guest, upid, 'snapshot_create');
   });
 
   app.post('/api/vms/:vmid/snapshots/:name/rollback', async (req, reply) => {
     const { guest, path } = await ownedGuest(req);
     if (!SNAPSHOT_NAME.test(req.params.name)) return reply.code(400).send({ error: 'Invalid snapshot name' });
-    const upid = await pve.post(`${path}/snapshot/${req.params.name}/rollback`);
+    const upid = await guardedTask(guest, () => pve.post(`${path}/snapshot/${req.params.name}/rollback`));
     return recordTask(req, guest, upid, 'snapshot_rollback');
   });
 
   app.delete('/api/vms/:vmid/snapshots/:name', async (req, reply) => {
     const { guest, path } = await ownedGuest(req);
     if (!SNAPSHOT_NAME.test(req.params.name)) return reply.code(400).send({ error: 'Invalid snapshot name' });
-    const upid = await pve.del(`${path}/snapshot/${req.params.name}`);
+    const upid = await guardedTask(guest, () => pve.del(`${path}/snapshot/${req.params.name}`));
     return recordTask(req, guest, upid, 'snapshot_delete');
   });
 

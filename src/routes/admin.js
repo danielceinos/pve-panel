@@ -1,6 +1,6 @@
 import bcrypt from 'bcryptjs';
 import { db, audit } from '../db.js';
-import { pve, clusterGuests, locateGuest, locateTemplate, invalidateGuestCache, guestPath } from '../pve.js';
+import { pve, clusterGuests, locateGuest, locateTemplate, invalidateGuestCache, guestPath, waitTask } from '../pve.js';
 import { startCustomerDeletion, deletionPlan, destroyServer, isProtected } from '../cleanup.js';
 import { tailscaleOverview } from '../tailscale.js';
 import { SCHEMES, currentScheme, setScheme } from '../appearance.js';
@@ -19,7 +19,7 @@ import {
 } from '../mail.js';
 import { sendInvitation, unusablePassword, inviteState } from '../invite.js';
 import { usageOf } from '../provision.js';
-import { backupSettings, saveBackupSettings, backupStorages } from '../backups.js';
+import { backupSettings, saveBackupSettings, backupStorages, assertNoBackupRestore, beginGuestOperation, trackGuestOperation } from '../backups.js';
 import { containerImages, containerStorages, forgetImageCache } from '../containers.js';
 import { networkOf, allNetworks } from '../network.js';
 import { adminOverview, removeDevice, syncGateway } from '../vpn.js';
@@ -319,15 +319,25 @@ export default async function adminRoutes(app) {
     },
   }, async (req, reply) => {
     const vmid = Number(req.params.vmid);
-    const user = db.prepare('SELECT id, email FROM users WHERE id = ?').get(req.body.userId);
-    if (!user) return badRequest(reply, 'That customer no longer exists');
+    const user = db.prepare('SELECT id, email, deleting FROM users WHERE id = ?').get(req.body.userId);
+    if (!user || user.deleting) return badRequest(reply, 'That customer no longer exists');
     const guest = await locateGuest(vmid);
     const label = req.body.label?.trim() || null;
-    const previous = db.prepare('SELECT user_id FROM vms WHERE vmid = ?').get(vmid);
-    db.prepare(`
-      INSERT INTO vms (vmid, user_id, type, label) VALUES (?, ?, ?, ?)
-      ON CONFLICT(vmid) DO UPDATE SET user_id = excluded.user_id, type = excluded.type, label = excluded.label
-    `).run(vmid, user.id, guest.type, label);
+    db.exec('BEGIN IMMEDIATE');
+    let previous;
+    try {
+      previous = db.prepare('SELECT user_id, state FROM vms WHERE vmid = ?').get(vmid);
+      assertNoBackupRestore(vmid);
+      if (previous?.user_id !== user.id) {
+        if (previous && previous.state !== 'ready') throw Object.assign(new Error('Wait until the current operation has finished'), { statusCode: 409 });
+      }
+      if (db.prepare('SELECT deleting FROM users WHERE id = ?').get(user.id)?.deleting !== 0) throw Object.assign(new Error('That customer no longer exists'), { statusCode: 400 });
+      db.prepare(`
+        INSERT INTO vms (vmid, user_id, type, label) VALUES (?, ?, ?, ?)
+        ON CONFLICT(vmid) DO UPDATE SET user_id = excluded.user_id, type = excluded.type, label = excluded.label
+      `).run(vmid, user.id, guest.type, label);
+      db.exec('COMMIT');
+    } catch (err) { db.exec('ROLLBACK'); throw err; }
     invalidateGuestCache();
     const renamedOnly = previous?.user_id === user.id;
     if (!renamedOnly) {
@@ -469,7 +479,19 @@ export default async function adminRoutes(app) {
       return reply.code(400).send({ error: `Unsupported action "${action}"` });
     }
     if (row.state !== 'ready') return reply.code(409).send({ error: 'Wait until the current operation has finished' });
-    const upid = await pve.post(`${guestPath(guest)}/status/${action}`);
+    const release = beginGuestOperation(guest.vmid);
+    let upid;
+    let submitted = false;
+    try {
+      upid = await pve.post(`${guestPath(guest)}/status/${action}`);
+      submitted = true;
+      trackGuestOperation(guest.vmid, guest.node, upid ?? null);
+      await waitTask(guest.node, upid);
+      release();
+    } catch (err) {
+      if ((!submitted && !(err.statusCode >= 500)) || /^Proxmox task failed:/.test(err.message)) release();
+      throw err;
+    }
     invalidateGuestCache();
     audit(req, guest.vmid, `admin_power_${action}`);
     return { task: typeof upid === 'string' && upid.startsWith('UPID:') ? upid : null };
@@ -481,6 +503,7 @@ export default async function adminRoutes(app) {
     if (row.state === 'creating' || row.state === 'deleting') {
       return reply.code(409).send({ error: 'Wait until the current operation has finished' });
     }
+    assertNoBackupRestore(guest.vmid);
     const actor = { account: { id: req.account.id }, ip: req.ip };
     destroyServer(actor, guest.vmid).catch((err) => {
       db.prepare("UPDATE vms SET state = 'failed', error = ? WHERE vmid = ?")
@@ -500,7 +523,14 @@ export default async function adminRoutes(app) {
 
   app.delete('/api/admin/vms/:vmid', async (req, reply) => {
     const vmid = Number(req.params.vmid);
-    db.prepare('DELETE FROM vms WHERE vmid = ?').run(vmid);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      assertNoBackupRestore(vmid);
+      const row = db.prepare('SELECT state FROM vms WHERE vmid = ?').get(vmid);
+      if (row && row.state !== 'ready' && row.state !== 'failed') throw Object.assign(new Error('Wait until the current operation has finished'), { statusCode: 409 });
+      db.prepare('DELETE FROM vms WHERE vmid = ?').run(vmid);
+      db.exec('COMMIT');
+    } catch (err) { db.exec('ROLLBACK'); throw err; }
     audit(req, vmid, 'admin_vm_unassign');
     return reply.code(204).send();
   });

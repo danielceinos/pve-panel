@@ -272,7 +272,9 @@ db.exec(`
     volid       TEXT,
     error       TEXT,
     started_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-    finished_at TEXT
+    finished_at TEXT,
+    assignment_id TEXT,                          -- vms.assignment_id when the job was queued
+    lifecycle_id  TEXT                           -- vms.lifecycle_id when the job was queued
   );
   CREATE INDEX IF NOT EXISTS backup_jobs_vm ON backup_jobs(vmid);
 
@@ -289,6 +291,54 @@ db.exec(`
     last_run_at TEXT,
     last_error  TEXT
   );
+`);
+
+// Stable identifiers for the current assignment and lifecycle of a server.
+// They are random tokens (never derived from a timestamp, so two changes in
+// the same second still differ):
+//   assignment_id  changes on insert and every ownership switch (including
+//                  away-and-back)
+//   lifecycle_id   also changes on state transitions (reinstall, deletion, …)
+// Backups/restore jobs snapshot both and revalidate them before acting.
+addColumn('vms', 'assignment_id', 'TEXT');
+addColumn('vms', 'lifecycle_id', 'TEXT');
+addColumn('backup_jobs', 'assignment_id', 'TEXT');
+addColumn('backup_jobs', 'lifecycle_id', 'TEXT');
+addColumn('backup_jobs', 'storage', 'TEXT');
+const legacySchedules = !db.prepare('PRAGMA table_info(backup_schedules)').all().some((c) => c.name === 'assignment_id');
+addColumn('backup_schedules', 'assignment_id', 'TEXT');
+// An old schedule cannot prove that the owner has not changed away and back.
+if (legacySchedules) db.exec('DELETE FROM backup_schedules');
+db.exec(`
+  UPDATE vms SET assignment_id = lower(hex(randomblob(16))) WHERE assignment_id IS NULL;
+  UPDATE vms SET lifecycle_id = lower(hex(randomblob(16))) WHERE lifecycle_id IS NULL;
+
+  -- Barriers survive restarts; a task ID allows startup to follow the task.
+  CREATE TABLE IF NOT EXISTS guest_operation_leases (
+    vmid INTEGER PRIMARY KEY, node TEXT, upid TEXT
+  );
+
+  CREATE TRIGGER IF NOT EXISTS vms_assignment_on_insert AFTER INSERT ON vms
+  WHEN NEW.assignment_id IS NULL OR NEW.lifecycle_id IS NULL
+  BEGIN
+    UPDATE vms SET
+      assignment_id = COALESCE(NEW.assignment_id, lower(hex(randomblob(16)))),
+      lifecycle_id = COALESCE(NEW.lifecycle_id, lower(hex(randomblob(16))))
+    WHERE vmid = NEW.vmid;
+  END;
+
+  CREATE TRIGGER IF NOT EXISTS vms_assignment_on_owner AFTER UPDATE OF user_id ON vms
+  WHEN NEW.user_id IS NOT OLD.user_id
+  BEGIN
+    UPDATE vms SET
+      assignment_id = lower(hex(randomblob(16))),
+      lifecycle_id = lower(hex(randomblob(16)))
+    WHERE vmid = NEW.vmid;
+  END;
+
+  CREATE TRIGGER IF NOT EXISTS vms_lifecycle_on_state AFTER UPDATE OF state ON vms
+  WHEN NEW.state IS NOT OLD.state
+  BEGIN UPDATE vms SET lifecycle_id = lower(hex(randomblob(16))) WHERE vmid = NEW.vmid; END;
 `);
 
 // Container images (LXC templates, e.g. local:vztmpl/debian-13-standard_….tar.zst)
