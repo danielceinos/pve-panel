@@ -44,7 +44,6 @@ async function authPlugin(app, { scope }) {
   await app.register(jwt, {
     secret: adminOnly ? `${config.jwtSecret}:admin` : config.jwtSecret,
     cookie: { cookieName, signed: false },
-    sign: { expiresIn: `${SESSION_HOURS}h` },
   });
 
   app.decorateRequest('account', null);
@@ -101,11 +100,10 @@ async function authPlugin(app, { scope }) {
 
   function issueSession(userId, ttlSeconds = SESSION_HOURS * 3600, { internal, iat, exp, version = securityVersion(userId) } = {}) {
     const { id: sid } = createSession(userId, scope, ttlSeconds, version);
-    const payload = { sub: userId, scope, sid, sv: version };
+    const payload = { sub: userId, scope, sid, sv: version, exp: exp ?? Math.floor(Date.now() / 1000) + ttlSeconds };
     if (internal) payload.internal = internal;
     if (iat !== undefined) payload.iat = iat;
-    if (exp !== undefined) payload.exp = exp;
-    const token = app.jwt.sign(payload, { expiresIn: `${ttlSeconds}s` });
+    const token = app.jwt.sign(payload);
     return { token, sid, version };
   }
 

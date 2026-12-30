@@ -91,7 +91,7 @@ test('a newly verified registration does not inherit panel backup records', asyn
   db.prepare("INSERT INTO backups (volid, vmid, user_id, storage, kind) VALUES (?, 101, ?, 'pbs', 'manual')").run(volid, customer.userId);
   stack.mock.vms.get(101).rtime += 1000;
   assert.equal((await admin.put('/api/admin/vms/101', { userId: customer.userId })).status, 200);
-  assert.equal(db.prepare('SELECT * FROM backups WHERE volid = ?').get(volid), undefined);
+  assert.equal(db.prepare('SELECT assignment_token FROM backups WHERE volid = ?').get(volid).assignment_token, null);
   assert.deepEqual((await customer.get('/api/vms/101/backups')).json.backups, []);
   assert.ok(stack.mock.backups.has(volid), 'the backup itself is not deleted');
 });
@@ -100,7 +100,7 @@ test('the assignment CLI binds the live guest identity', async () => {
   await promisify(execFile)(process.execPath, ['--disable-warning=ExperimentalWarning', 'scripts/assign-vm.js', '102', 'identity@example.com'], {
     cwd: process.cwd(),
     env: { ...process.env, DOTENV_CONFIG_PATH: path.join(stack.dir, 'no-such.env'), DB_PATH: path.join(stack.dir, 'panel.db'),
-      JWT_SECRET: 'test-secret-test-secret-test-secret', PVE_URL: stack.mock.url,
+      NODE_ENV: 'test', PVE_ALLOW_INSECURE: 'true', JWT_SECRET: 'test-secret-test-secret-test-secret', PVE_URL: stack.mock.url,
       PVE_TOKEN_ID: 'panel@pve!panel', PVE_TOKEN_SECRET: 'x' },
   });
   const row = db.prepare('SELECT * FROM vms WHERE vmid = 102').get();

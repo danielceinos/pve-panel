@@ -262,7 +262,7 @@ test('legacy databases are migrated preserving rows, keys and historic ids', () 
       { vmid: 101, user_id: 1 }, { vmid: 102, user_id: 2 },
     ]);
     assert.deepEqual(r.passkeys, [{ id: 'cred-one', user_id: 1 }]);
-    assert.deepEqual(r.tokens, [{ id: 1, user_id: 2 }]);
+    assert.deepEqual(r.tokens, [], 'older non-expiring MCP tokens are revoked during migration');
     assert.deepEqual(r.audit, [{ user_id: 7, action: 'admin_user_create' }]);
     assert.deepEqual(r.backups, [{ volid: 'pbs:backup/vm/101/a', user_id: 9 }]);
     assert.deepEqual(r.custom, { custom_label: 'preserved', custom_upper: 'PRESERVED' });
@@ -375,7 +375,7 @@ test('concurrent starts serialize migration and keep the allocation sequence', a
       db.prepare("INSERT INTO users (email, password_hash) VALUES ('existing@example.com', 'hash')").run();
     `);
     lock = new DatabaseSync(dbPath);
-    lock.exec('PRAGMA foreign_keys = OFF;');
+    lock.exec('PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;');
     const schema = lock.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'").get().sql;
     const legacySql = schema.replace(/^CREATE TABLE (?:"users"|users)/i, 'CREATE TABLE users_legacy')
       .replace(/\bAUTOINCREMENT\b/i, '');
