@@ -218,7 +218,16 @@ function ruleMatches(actual, expected) {
 
 /** Read-only check, also used with the saved configuration before rollback. */
 export async function verifyIsolation(path, net, savedConfig = null) {
-  await assertFirewallActive(path);
+  const [, vnets, subnets] = await Promise.all([
+    assertFirewallActive(path),
+    pve.get('/cluster/sdn/vnets', { running: 1 }),
+    pve.get(`/cluster/sdn/vnets/${net.vnet}/subnets`, { running: 1 }),
+  ]);
+  const subnet = Array.isArray(subnets) && subnets.length === 1 ? subnets[0] : null;
+  if (!Array.isArray(vnets) || !vnets.some((item) => item.vnet === net.vnet && item.zone === zone)
+      || !subnet || (subnet.cidr !== net.subnet && subnet.subnet !== `${zone}-${net.subnet.replace('/', '-')}`)) {
+    throw isolationError('the running private network does not match its assignment');
+  }
   const type = path.includes('/lxc/') ? 'lxc' : 'qemu';
   if (savedConfig !== null && (!savedConfig || typeof savedConfig !== 'object' || Array.isArray(savedConfig))) {
     throw isolationError('saved network configuration is unavailable');
