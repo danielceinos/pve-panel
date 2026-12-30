@@ -113,89 +113,66 @@ export function nicModel(net0) {
   return /^([a-z0-9]+)(=|,|$)/i.exec(net0 ?? '')?.[1] ?? 'virtio';
 }
 
-/**
- * Locks a server into its customer's network with the Proxmox VM firewall.
- * Requires the datacenter firewall to be enabled (see the documentation: https://sebastianflint.github.io/pve-panel).
- */
-export async function isolateGuest(path, net) {
-  await pve.put(`${path}/firewall/options`, {
-    enable: 1,
-    ipfilter: 1,     // only addresses from the ipfilter-net0 set may be used
-    macfilter: 1,    // only the NIC's own MAC address
-    policy_in: 'ACCEPT',
-    policy_out: 'ACCEPT',
-  });
-
-  // A clone copies the template's firewall config; start from a clean set.
-  await pve.del(`${path}/firewall/ipset/ipfilter-net0`, { force: 1 }).catch(() => {});
-  await pve.post(`${path}/firewall/ipset`, { name: 'ipfilter-net0', comment: 'Managed by the panel' });
-  await pve.post(`${path}/firewall/ipset/ipfilter-net0`, { cidr: net.subnet });
-
-  await ensureVpnRules(path, net);
-  await ensureEgressRules(path, net);
-
-  // Both at position 0, so the ACCEPT for the own network ends up above the DROP.
-  await pve.post(`${path}/firewall/rules`, {
-    type: 'in', action: 'DROP', source: ALL_CUSTOMERS, enable: 1, pos: 0,
-    comment: 'panel: block other customer networks',
-  });
-  await pve.post(`${path}/firewall/rules`, {
-    type: 'in', action: 'ACCEPT', source: net.subnet, enable: 1, pos: 0,
-    comment: 'panel: allow own network',
-  });
+// The panel owns the firewall of customer-created guests. Do not rely on
+// comments: compare ordered rules and exact ipset contents before every start.
+function isolationError(message) {
+  const err = new Error(`Network isolation: ${message}. Contact your provider.`);
+  err.statusCode = 409;
+  err.expose = true;
+  return err;
 }
 
-/**
- * VPN devices come from <vpn prefix>.<n>.0/24 via the central gateway. The
- * gateway already restricts them, but each server also accepts only its own
- * customer's VPN range (defence in depth). Idempotent: used for new servers
- * and to add the rules to servers created before VPN was switched on.
- */
-export async function ensureVpnRules(path, net) {
-  const rules = await pve.get(`${path}/firewall/rules`);
-  if (rules.some((r) => r.comment === 'panel: allow own VPN devices')) return;
-  await pve.post(`${path}/firewall/rules`, {
-    type: 'in', action: 'DROP', source: `${config.vpn.prefix}.0.0/16`, enable: 1, pos: 0,
-    comment: 'panel: block other customers\' VPN devices',
-  });
-  await pve.post(`${path}/firewall/rules`, {
-    type: 'in', action: 'ACCEPT', source: net.vpnSubnet, enable: 1, pos: 0,
-    comment: 'panel: allow own VPN devices',
-  });
+export function requireNetworkMode(row = null) {
+  if (row && !row.created_by_customer) {
+    if (!config.network.trustAssigned) throw isolationError('this assigned server needs provider-verified isolation');
+    return false;
+  }
+  if (!config.network.enabled) {
+    if (!config.network.trustExternal) throw isolationError('customer networks are disabled');
+    return false;
+  }
+  return true;
 }
 
-/**
- * Puts a server's isolation back in place without duplicating anything, e.g.
- * after a restore from a backup that was made before a rule existed.
- */
-export async function ensureIsolation(path, net) {
-  await pve.put(`${path}/firewall/options`, {
-    enable: 1, ipfilter: 1, macfilter: 1, policy_in: 'ACCEPT', policy_out: 'ACCEPT',
-  });
-  const sets = await pve.get(`${path}/firewall/ipset`).catch(() => []);
-  if (!sets.some((s) => s.name === 'ipfilter-net0')) {
-    await pve.post(`${path}/firewall/ipset`, { name: 'ipfilter-net0', comment: 'Managed by the panel' });
+/** All present devices must be on the intended VNet, with firewall enabled. */
+export function networkDevices(cfg, net, type) {
+  const devices = Object.entries(cfg).filter(([key]) => /^net\d+$/.test(key));
+  if (!devices.length) throw isolationError('no network device is configured');
+  if (Number(cfg.onboot ?? 0) !== 0) throw isolationError('automatic host boot is enabled');
+  for (const [key, value] of devices) {
+    const parts = String(value).split(',');
+    const values = (name) => parts.filter((p) => p.startsWith(`${name}=`)).map((p) => p.slice(name.length + 1));
+    if (values('bridge').length !== 1 || values('bridge')[0] !== net.vnet
+      || values('firewall').length !== 1 || values('firewall')[0] !== '1'
+      || values('tag').length || values('trunks').length) {
+      throw isolationError(`${key} is not protected on ${net.vnet}`);
+    }
+    // Proxmox adds configured LXC addresses to the IP filter implicitly.
+    if (type === 'lxc' && (values('ip').some((v) => v !== 'dhcp')
+      || values('ip6').some((v) => v !== 'manual'))) {
+      throw isolationError(`${key} has unsupported container IP settings`);
+    }
   }
-  const entries = await pve.get(`${path}/firewall/ipset/ipfilter-net0`).catch(() => []);
-  if (!entries.some((e) => e.cidr === net.subnet)) {
-    await pve.post(`${path}/firewall/ipset/ipfilter-net0`, { cidr: net.subnet });
-  }
-  const rules = await pve.get(`${path}/firewall/rules`);
-  if (!rules.some((r) => r.comment === 'panel: allow own network')) {
-    await pve.post(`${path}/firewall/rules`, {
-      type: 'in', action: 'DROP', source: ALL_CUSTOMERS, enable: 1, pos: 0, comment: 'panel: block other customer networks',
-    });
-    await pve.post(`${path}/firewall/rules`, {
-      type: 'in', action: 'ACCEPT', source: net.subnet, enable: 1, pos: 0, comment: 'panel: allow own network',
-    });
-  }
-  await ensureVpnRules(path, net);
-  await ensureEgressRules(path, net);
+  return devices.map(([key]) => key);
 }
 
-// ---- Outgoing traffic ---------------------------------------------------------
+export async function assertFirewallActive(path) {
+  const node = /^\/nodes\/([^/]+)\//.exec(path)?.[1];
+  if (!node) throw isolationError('server node is unknown');
+  let dc, host, service;
+  try {
+    [dc, host] = await Promise.all([pve.get('/cluster/firewall/options'), pve.get(`/nodes/${node}/firewall/options`)]);
+    const name = Number(host?.nftables) === 1 ? 'proxmox-firewall' : 'pve-firewall';
+    service = await pve.get(`/nodes/${node}/services/${name}/state`);
+  } catch {
+    throw isolationError('the datacenter or host firewall cannot be checked');
+  }
+  if (Number(dc?.enable) !== 1 || Number(dc?.ebtables ?? 1) !== 1
+    || Number(host?.enable ?? 1) !== 1 || service?.['active-state'] !== 'active' || service?.state !== 'running') {
+    throw isolationError('the datacenter or host firewall is not active');
+  }
+}
 
-/** Is this IPv4 address inside one of the CIDRs? */
 function inAny(ip, cidrs) {
   const n = (a) => a.split('.').reduce((acc, o) => ((acc << 8) + Number(o)) >>> 0, 0);
   return cidrs.some((c) => {
@@ -205,58 +182,113 @@ function inAny(ip, cidrs) {
   });
 }
 
-/**
- * Customer servers may reach the internet, their own network and their own VPN
- * devices, but nothing internal: the host NATs everything it can route, which
- * includes your LAN and any private network behind it. The IP filter (see
- * isolateGuest) pins the source address, so this can't be bypassed from inside.
- * Idempotent: used for new servers and re-applied to existing ones at startup.
- */
-export async function ensureEgressRules(path, net) {
-  const rules = await pve.get(`${path}/firewall/rules`);
-  if (rules.some((r) => r.comment === 'panel: egress allow own network')) return;
-
-  const post = (rule) => pve.post(`${path}/firewall/rules`, { type: 'out', enable: 1, pos: 0, ...rule });
-
-  // Inserted bottom-up at position 0, so the ACCEPTs end up above the DROPs.
-  for (const cidr of [...config.network.blockedNets].reverse()) {
-    await post({ action: 'DROP', dest: cidr, comment: `panel: egress block ${cidr}` });
-  }
-  if (inAny(dns, config.network.blockedNets)) {
-    // An internal DNS server configured for customers must stay reachable.
-    await post({ action: 'ACCEPT', dest: `${dns}/32`, proto: 'udp', dport: '53', comment: 'panel: egress allow DNS (udp)' });
-    await post({ action: 'ACCEPT', dest: `${dns}/32`, proto: 'tcp', dport: '53', comment: 'panel: egress allow DNS (tcp)' });
-  }
-  await post({ action: 'ACCEPT', dest: net.vpnSubnet, comment: 'panel: egress allow own VPN devices' });
-  await post({ action: 'ACCEPT', dest: net.subnet, comment: 'panel: egress allow own network' });
+function isolationRules(net) {
+  const rule = (type, action, field, value, comment, extra = {}) => ({
+    type, action, [field]: value, enable: 1, comment, ...extra,
+  });
+  const blocked = [...new Set([ALL_CUSTOMERS, `${config.vpn.prefix}.0.0/16`, ...config.network.blockedNets])];
+  return [
+    rule('in', 'DROP', 'source', '::/0', 'panel: block IPv6 in'),
+    rule('out', 'DROP', 'dest', '::/0', 'panel: block IPv6 out'),
+    rule('out', 'ACCEPT', 'source', '0.0.0.0/32', 'panel: allow DHCP', { proto: 'udp', sport: '68', dport: '67', dest: '255.255.255.255/32' }),
+    rule('out', 'DROP', 'source', '0.0.0.0/32', 'panel: block unspecified IPv4'),
+    rule('in', 'ACCEPT', 'source', net.subnet, 'panel: allow own network'),
+    rule('in', 'ACCEPT', 'source', net.vpnSubnet, 'panel: allow own VPN devices'),
+    rule('in', 'DROP', 'source', ALL_CUSTOMERS, 'panel: block other customer networks'),
+    rule('in', 'DROP', 'source', `${config.vpn.prefix}.0.0/16`, "panel: block other customers' VPN devices"),
+    rule('out', 'ACCEPT', 'dest', net.subnet, 'panel: egress allow own network'),
+    rule('out', 'ACCEPT', 'dest', net.vpnSubnet, 'panel: egress allow own VPN devices'),
+    ...(inAny(dns, blocked) && !inAny(dns, [ALL_CUSTOMERS, `${config.vpn.prefix}.0.0/16`]) ? ['udp', 'tcp'].map((proto) =>
+      rule('out', 'ACCEPT', 'dest', `${dns}/32`, `panel: egress allow DNS (${proto})`, { proto, dport: '53' })) : []),
+    ...blocked.map((cidr) => rule('out', 'DROP', 'dest', cidr, `panel: egress block ${cidr}`)),
+  ];
 }
 
-/**
- * Brings every customer-created server up to the current isolation rules
- * (e.g. servers created before a rule existed). Runs once at startup.
- */
+function ruleMatches(actual, expected) {
+  if (!actual || actual.errors) return false;
+  for (const [key, value] of Object.entries(expected)) {
+    if (String(actual[key] ?? '') !== String(value)) return false;
+  }
+  // Extra match conditions or group rules would narrow or replace a guard.
+  const version = (expected.source ?? expected.dest).includes(':') ? 6 : 4;
+  if (actual.ipversion !== undefined && Number(actual.ipversion) !== version) return false;
+  return !['iface', 'macro', 'sport', 'icmp-type', 'log', 'rate', 'source', 'dest', 'proto', 'dport']
+    .some((key) => expected[key] === undefined && actual[key] !== undefined && actual[key] !== '');
+}
+
+/** Read-only check, also used with the saved configuration before rollback. */
+export async function verifyIsolation(path, net, savedConfig = null) {
+  await assertFirewallActive(path);
+  const type = path.includes('/lxc/') ? 'lxc' : 'qemu';
+  if (savedConfig !== null && (!savedConfig || typeof savedConfig !== 'object' || Array.isArray(savedConfig))) {
+    throw isolationError('saved network configuration is unavailable');
+  }
+  const [cfg, current, opts, rules] = await Promise.all([
+    savedConfig !== null ? Promise.resolve(savedConfig) : pve.get(`${path}/config`),
+    savedConfig !== null ? Promise.resolve(savedConfig) : pve.get(`${path}/config`, { current: 1 }),
+    pve.get(`${path}/firewall/options`), pve.get(`${path}/firewall/rules`),
+  ]);
+  const devices = [...new Set([...networkDevices(cfg, net, type), ...networkDevices(current, net, type)])];
+  if (Number(opts?.enable) !== 1 || Number(opts?.ipfilter) !== 1 || Number(opts?.macfilter) !== 1
+    || Number(opts?.dhcp ?? 0) !== 0 || Number(opts?.ndp ?? 1) !== 0 || Number(opts?.radv ?? 0) !== 0
+    || opts?.policy_in !== 'ACCEPT' || opts?.policy_out !== 'ACCEPT') throw isolationError('VM firewall options are not safe');
+  const expected = isolationRules(net);
+  if (!Array.isArray(rules) || !expected.every((r, i) => ruleMatches(rules[i], r))) throw isolationError('firewall rules are not safe');
+  for (const device of devices) {
+    const entries = await pve.get(`${path}/firewall/ipset/ipfilter-${device}`);
+    if (!Array.isArray(entries) || entries.length !== 2
+      || ![net.subnet, '0.0.0.0'].every((cidr) => entries.some((e) => e.cidr === cidr && Number(e.nomatch ?? 0) === 0))) throw isolationError(`IP filter for ${device} is not safe`);
+  }
+}
+
+/** Rebuild on a stopped guest only. A partial failure must never be started. */
+export async function ensureIsolation(path, net) {
+  await assertFirewallActive(path);
+  const status = await pve.get(`${path}/status/current`);
+  if (status?.status !== 'stopped') throw isolationError('server must be stopped before changing its firewall');
+  const devices = networkDevices(await pve.get(`${path}/config`), net, path.includes('/lxc/') ? 'lxc' : 'qemu');
+  await pve.put(`${path}/firewall/options`, { enable: 1, ipfilter: 1, macfilter: 1, dhcp: 0, ndp: 0, radv: 0, policy_in: 'ACCEPT', policy_out: 'ACCEPT' });
+  const sets = await pve.get(`${path}/firewall/ipset`);
+  for (const device of devices) {
+    const name = `ipfilter-${device}`;
+    if (sets.some((s) => s.name === name)) await pve.del(`${path}/firewall/ipset/${name}`, { force: 1 });
+    await pve.post(`${path}/firewall/ipset`, { name, comment: 'Managed by the panel' });
+    await pve.post(`${path}/firewall/ipset/${name}`, { cidr: net.subnet });
+    // DHCP starts with source 0.0.0.0; the rules above restrict its use.
+    await pve.post(`${path}/firewall/ipset/${name}`, { cidr: '0.0.0.0' });
+  }
+  const rules = await pve.get(`${path}/firewall/rules`);
+  for (let i = rules.length - 1; i >= 0; i -= 1) await pve.del(`${path}/firewall/rules/${i}`);
+  // Proxmox inserts every new rule at the top.
+  for (const rule of isolationRules(net).reverse()) await pve.post(`${path}/firewall/rules`, rule);
+  await verifyIsolation(path, net);
+}
+
+export const isolateGuest = ensureIsolation;
+
+/** Validate an assigned or customer-created guest before it can start. */
+export async function checkGuestNetwork(path, row, savedConfig = null) {
+  if (!requireNetworkMode(row)) return;
+  const net = networkOf(row.user_id);
+  if (!net) throw isolationError('the customer has no private network');
+  await verifyIsolation(path, net, savedConfig);
+}
+
+// VPN setup must not append rules based on comments or modify running guests.
+export async function ensureVpnRules(path, net) { await verifyIsolation(path, net); }
+export async function ensureEgressRules(path, net) { await verifyIsolation(path, net); }
+
 export async function reapplyIsolation(log) {
   if (!config.network.enabled) return;
-  const rows = db.prepare(`
-    SELECT v.* FROM vms v
-    JOIN networks n ON n.user_id = v.user_id
-    WHERE v.created_by_customer = 1 AND v.state = 'ready'
-  `).all();
-  let updated = 0;
+  const rows = db.prepare(`SELECT v.* FROM vms v WHERE v.created_by_customer = 1 AND v.state = 'ready'`).all();
   for (const row of rows) {
-    const net = networkOf(row.user_id);
-    const guest = await verifyGuestIdentity(row).catch(() => null);
-    if (!net || !guest) continue;
     try {
-      const path = guestPath(guest);
-      await ensureVpnRules(path, net);
-      await ensureEgressRules(path, net);
-      updated += 1;
+      const guest = await verifyGuestIdentity(row);
+      await checkGuestNetwork(guestPath(guest), row);
     } catch (err) {
-      log.warn(`Isolation rules for VM ${row.vmid} not updated: ${err.message}`);
+      log.warn(`Isolation check for VM ${row.vmid} failed: ${err.message}`);
     }
   }
-  if (rows.length) log.info(`Isolation rules checked on ${updated} of ${rows.length} customer servers`);
 }
 
 // ---- Removing a network and keeping aliases current ---------------------------

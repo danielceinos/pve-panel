@@ -5,7 +5,7 @@ import {
   pve, clusterGuests, locateTemplate, waitTask, bootDiskKey, diskSizeGb, serial,
   invalidateGuestCache, guestPath, guestForBinding, guestIdentityMatches, verifyGuestIdentity, sleep,
 } from './pve.js';
-import { ensureNetwork, isolateGuest, nicModel } from './network.js';
+import { ensureNetwork, isolateGuest, nicModel, requireNetworkMode, assertFirewallActive, checkGuestNetwork } from './network.js';
 import { setupWindows, windowsPasswordProblem } from './windows.js';
 import { agentExec } from './agent.js';
 import { expiryForNewServer } from './expiry.js';
@@ -153,6 +153,7 @@ function applySetupRules(spec, offered) {
 export async function createServer(req, spec) {
   const account = req.account;
   if (!account.can_create) throw new ProvisionError(403, 'Creating servers is not enabled for your account');
+  requireNetworkMode();
   if (creatingFor.has(account.id)) {
     throw new ProvisionError(409, 'Another server is being created. Wait until it has finished.');
   }
@@ -186,6 +187,12 @@ export async function createServer(req, spec) {
     if (over.length) throw new ProvisionError(409, `This exceeds your plan: ${over.join(', ')}`);
 
     // The customer's private network (created with their first server)
+    if (config.network.enabled) {
+      await assertFirewallActive(`/nodes/${encodeURIComponent(isContainer ? ctRow.node : tpl.node)}/`);
+      if (!isContainer && Number((await pve.get(`${guestPath(tpl)}/config`)).onboot ?? 0) !== 0) {
+        throw new ProvisionError(409, 'Turn off automatic host boot on the template before cloning it');
+      }
+    }
     const net = config.network.enabled ? await ensureNetwork(account.id) : null;
 
     // Reserve ID + start clone, serialised against other creations
@@ -285,11 +292,15 @@ async function finishCreate(actor, node, vmid, cloneUpid, spec, tplRow, net, {
 
     progress('Configuring');
     const cfg = await pve.get(`${path}/config`);
-    const params = { cores: spec.cores, sockets: 1, memory: spec.memoryMb };
+    const params = { cores: spec.cores, sockets: 1, memory: spec.memoryMb, onboot: 0 };
     if (net) {
       // Customer's VNet, firewall on for isolation. A kept MAC (reinstall) gets
       // the same DHCP address again; otherwise Proxmox assigns a new one.
-      params.net0 = `${nicModel(cfg.net0)}${mac ? `=${mac}` : ''},bridge=${net.vnet},firewall=1`;
+      const nics = Object.keys(cfg).filter((key) => /^net\d+$/.test(key));
+      if (!nics.includes('net0')) nics.push('net0');
+      for (const key of nics) {
+        params[key] = `${nicModel(cfg[key])}${key === 'net0' && mac ? `=${mac}` : ''},bridge=${net.vnet},firewall=1`;
+      }
     } else if (mac && cfg.net0) {
       params.net0 = cfg.net0.replace(/^(\w+)=([0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5})/, `$1=${mac}`);
     }
@@ -312,6 +323,7 @@ async function finishCreate(actor, node, vmid, cloneUpid, spec, tplRow, net, {
     }
 
     progress('Starting');
+    await checkGuestNetwork(path, identityRow);
     await verifyGuestIdentity(identityRow);
     await waitTask(node, await pve.post(`${path}/status/start`));
 
@@ -356,6 +368,7 @@ async function finishContainer(actor, node, vmid, createUpid, net, { marker, don
       await isolateGuest(path, net);
     }
     progress('Starting');
+    await checkGuestNetwork(path, identityRow);
     await verifyGuestIdentity(identityRow);
     await waitTask(node, await pve.post(`${path}/status/start`));
     await verifyGuestIdentity(identityRow);
@@ -387,6 +400,7 @@ export async function reinstallServer(req, row, input) {
     throw new ProvisionError(403, 'Only servers you created yourself can be reinstalled');
   }
   if (!account.can_create) throw new ProvisionError(403, 'Reinstalling is not enabled for your account');
+  requireNetworkMode(row);
   if (activeRun(row.vmid)) throw new ProvisionError(409, 'Windows updates are being installed on this server. Wait until they have finished.');
   if (row.expired_at) throw new ProvisionError(403, 'This server has expired. Extend it first.');
   if (!['ready', 'failed'].includes(row.state)) {
@@ -431,6 +445,12 @@ export async function reinstallServer(req, row, input) {
     applySetupRules(spec, offered);
     const tpl = isContainer ? null : await locateTemplate(spec.templateId);
     const templateRef = isContainer ? spec.templateId : tpl.vmid;
+    if (config.network.enabled) {
+      await assertFirewallActive(`/nodes/${encodeURIComponent(isContainer ? ctRow.node : tpl.node)}/`);
+      if (!isContainer && Number((await pve.get(`${guestPath(tpl)}/config`)).onboot ?? 0) !== 0) {
+        throw new ProvisionError(409, 'Turn off automatic host boot on the template before cloning it');
+      }
+    }
     const net = config.network.enabled ? await ensureNetwork(account.id) : null;
 
     // The row keeps the ID reserved: new creations skip IDs the panel knows.
@@ -604,6 +624,7 @@ export async function resizeServer(req, row, { cores, memoryMb, diskGb, restart 
 
     let restartTask = null;
     if (cpuMemChanged && running && restart && !container) {
+      await checkGuestNetwork(path, row);
       await verifyGuestIdentity(row);
       restartTask = await pve.post(`${path}/status/reboot`); // a Proxmox restart applies pending changes
       invalidateGuestCache();

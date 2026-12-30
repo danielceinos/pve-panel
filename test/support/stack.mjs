@@ -132,6 +132,7 @@ export async function startStack({ env = {}, mail = false } = {}) {
     ADMIN_HOST: '127.0.0.1',
     ADMIN_PORT: String(adminPort),
     CUSTOMER_NETWORKS: 'true',
+    TRUST_ASSIGNED_NETWORKS: 'true', // mock assigned servers are independently isolated
     VPN_ENABLED: 'true',
     VPN_GATEWAY_VMID: '150',
     VPN_ENDPOINT: 'vpn.example.com:51820',

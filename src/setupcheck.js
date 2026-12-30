@@ -15,7 +15,7 @@ import { db } from './db.js';
 import { config } from './config.js';
 import { weakJwtSecretReason } from './jwt-secret.js';
 import { pve, probe, clusterGuests, guestPath, bootDiskKey, diskSizeGb } from './pve.js';
-import { allNetworks } from './network.js';
+import { allNetworks, networkOf, verifyIsolation } from './network.js';
 import { adminOverview } from './vpn.js';
 import { updatesEnabled } from './winupdate.js';
 import { versionInfo, updateStatus } from './version.js';
@@ -98,7 +98,7 @@ function aclFix(p, missing, role = 'PanelCustomer') {
       + 'on the path. If the API token has privilege separation, use --tokens with the token ID instead of --users.',
     commands: [
       `pveum role modify ${role} --append 1 --privs "${missing.join(' ')}"`,
-      `pveum acl modify ${p} --users ${tokenUser()} --roles ${role}`,
+      `pveum acl modify ${p} --users ${tokenUser()} --roles ${role}${p === '/' || p.startsWith('/nodes/') ? ' --propagate 0' : ''}`,
     ],
   };
 }
@@ -224,6 +224,11 @@ async function requirements(ctx) {
     reqs.push({ path: `/storage/${st}`, label: `Storage ${st}`, privs: [['Datastore.AllocateSpace', 'create disks'], ['Datastore.Audit', 'show free space', 'warn']] });
   }
   if (config.network.enabled) {
+    if (!poolPrivs.some(([p]) => p === 'VM.Config.Network')) poolPrivs.push(['VM.Config.Network', 'restore managed firewall rules']);
+    reqs.push({ path: '/', label: 'Datacenter firewall', role: 'PanelAudit', privs: [['Sys.Audit', 'verify firewall before starting servers']] });
+    for (const node of new Set([...ctx.guests.values()].map((g) => g.node).filter(Boolean))) {
+      reqs.push({ path: `/nodes/${node}`, label: `Host firewall ${node}`, role: 'PanelAudit', privs: [['Sys.Audit', 'verify host firewall']] });
+    }
     reqs.push({ path: '/sdn', label: 'SDN (customer networks)', role: 'PanelNetwork', privs: [['SDN.Audit', 'read networks'], ['SDN.Allocate', 'create networks']] });
     reqs.push({ path: `/sdn/zones/${config.network.zone}`, label: `SDN zone ${config.network.zone}`, role: 'PanelNetwork', privs: [['SDN.Use', 'connect servers']] });
   }
@@ -445,9 +450,13 @@ async function checkContainerImages(c, ctx) {
 }
 
 async function checkNetworks(c, ctx) {
+  if (config.network.trustAssigned) {
+    c.add('network', 'net:assigned-trusted', 'warn', 'Assigned server networks are trusted',
+      'The panel does not verify isolation of manually assigned servers or their backups and snapshots.');
+  }
   if (!config.network.enabled) {
-    c.add('network', 'net:off', 'info', 'Customer networks are off',
-      'Servers keep the network of their template; customers are not isolated from each other by the panel. Set CUSTOMER_NETWORKS=true to give every customer an isolated network.');
+    c.add('network', 'net:off', config.network.trustExternal ? 'warn' : 'info', 'Customer networks are off',
+      config.network.trustExternal ? 'External isolation is trusted but not verified by the panel.' : 'Customer-created servers cannot be created or started until customer networks are enabled or external isolation is explicitly trusted.');
     return;
   }
   const nets = allNetworks();
@@ -503,49 +512,37 @@ async function checkNetworks(c, ctx) {
     }
   } catch (err) {
     if (!isForbidden(err)) throw err;
-    c.add('network', 'net:dcfw', 'skipped', 'Couldn\'t check the datacenter firewall',
-      'Reading it needs Sys.Audit on /, which the panel doesn\'t otherwise need. Customer isolation only works while it is on.', {
-        text: 'Optional, read-only: give the panel Sys.Audit on / (not inherited), so this check can see it.',
+    c.add('network', 'net:dcfw', 'error', 'Couldn\'t check the datacenter firewall',
+      'Reading it needs Sys.Audit on /. Starts are blocked when the panel cannot verify it.', {
+        text: 'Give the panel read-only Sys.Audit on / (not inherited) so it can verify isolation.',
         commands: ['pveum role add PanelAudit --privs "Sys.Audit"', `pveum acl modify / --users ${tokenUser()} --roles PanelAudit --propagate 0`],
       });
   }
 
-  // Every customer-created server: NIC firewall flag, VM firewall on, panel rules present
-  const rows = db.prepare(`
-    SELECT v.vmid, n.vnet FROM vms v JOIN networks n ON n.user_id = v.user_id
+  // Check all NICs, exact rule order and per-device IP filters, not comments.
+  const rows = db.prepare(`SELECT v.* FROM vms v
     WHERE v.created_by_customer = 1 AND v.state = 'ready'`).all();
   const broken = [];
   let checked = 0;
   for (const row of rows) {
     const g = ctx.guests.get(row.vmid);
-    if (!g) continue;
+    if (!g) { broken.push(`${row.vmid}: server not found`); continue; }
     try {
-      const p = guestPath(g);
-      const [cfg, opts, rules] = await Promise.all([
-        pve.get(`${p}/config`), pve.get(`${p}/firewall/options`), pve.get(`${p}/firewall/rules`),
-      ]);
-      const why = [];
-      const nic = Object.entries(cfg).find(([k, v]) => /^net\d+$/.test(k) && new RegExp(`bridge=${row.vnet}(,|$)`).test(String(v)));
-      if (!nic) why.push(`not connected to ${row.vnet}`);
-      else if (!/(^|,)firewall=1(,|$)/.test(String(nic[1]))) why.push('firewall flag off on the network card');
-      if (Number(opts?.enable) !== 1) why.push('VM firewall off');
-      if (!rules.some((r) => r.comment === 'panel: allow own network')) why.push('panel rules missing');
-      if (why.length) broken.push(`${row.vmid}: ${why.join(', ')}`);
+      const net = networkOf(row.user_id);
+      if (!net) throw new Error('customer network missing');
+      await verifyIsolation(guestPath(g), net);
       checked += 1;
-    } catch {
-      // unreadable: the permission check already reports why
+    } catch (err) {
+      broken.push(`${row.vmid}: ${err.message}`);
     }
   }
   if (broken.length) {
-    c.add('network', 'net:isolation', 'error', `${broken.length} customer server${broken.length > 1 ? 's are' : ' is'} not isolated`,
-      broken.join('; ') + '.', {
-        text: 'In Proxmox, for each server: Firewall, Options, Firewall = Yes; Hardware, Network Device, Firewall checked. '
-          + 'Missing panel rules are added again when the panel restarts.',
-        commands: ['pvesh set /nodes/<node>/qemu/<vmid>/firewall/options --enable 1'],
-      });
+    c.add('network', 'net:isolation', 'error', `${broken.length} customer server${broken.length > 1 ? 's need' : ' needs'} isolation checks`,
+      broken.join('; '), { text: 'Stop the server and ask an administrator to restore its network and firewall configuration.' });
   } else if (checked) {
-    c.add('network', 'net:isolation', 'ok', `All ${checked} customer-created servers are isolated`, 'Firewall on, panel rules present.');
+    c.add('network', 'net:isolation', 'ok', `All ${checked} customer-created servers passed isolation checks`, 'All network devices, filters and firewall rules checked.');
   }
+
 }
 
 async function checkRemote(c) {
