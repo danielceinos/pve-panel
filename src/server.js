@@ -97,10 +97,10 @@ async function brandingFiles(app) {
     prefix: '/branding/',
     decorateReply: false,
     allowedPath: (p) => { const f = p.replace(/^\//, ''); return ICON_FILE.test(f) || LOGO_FILE.test(f); },
-    setHeaders: (res) => {
+    setHeaders: (reply) => {
       // Files added by the operator: never allow scripts, even in an SVG opened directly.
-      res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
-      res.setHeader('Cache-Control', 'public, max-age=3600');
+      reply.header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
+      reply.header('Cache-Control', 'public, max-age=3600');
     },
   });
 }
