@@ -2,7 +2,7 @@
 // versions that used a plain INTEGER PRIMARY KEY.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -16,9 +16,9 @@ function tempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'pve-panel-account-ids-'));
 }
 
-function runPanel(dbPath, body) {
+function panelCommand(dbPath, body) {
   const code = `const { db } = await import(${JSON.stringify(dbModule)});\n${body}`;
-  const result = spawnSync(process.execPath, [
+  return [[
     '--disable-warning=ExperimentalWarning', '--input-type=module', '-e', code,
   ], {
     cwd: root,
@@ -34,11 +34,28 @@ function runPanel(dbPath, body) {
       DB_PATH: dbPath,
       UPDATE_CHECK: 'false',
     },
-  });
+  }];
+}
+
+function runPanel(dbPath, body) {
+  const result = spawnSync(process.execPath, ...panelCommand(dbPath, body));
   if (result.status !== 0) {
     throw new Error(`panel child failed (${result.status}):\n${result.stdout}\n${result.stderr}`);
   }
   return result.stdout.trim();
+}
+
+function runPanelAsync(dbPath, body) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ...panelCommand(dbPath, body));
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (data) => { stdout += data; });
+    child.stderr.on('data', (data) => { stderr += data; });
+    child.on('error', reject);
+    child.on('close', (code) => code === 0 ? resolve(stdout.trim())
+      : reject(new Error(`panel child failed (${code}):\n${stdout}\n${stderr}`)));
+  });
 }
 
 const LEGACY_USERS = `
@@ -127,6 +144,13 @@ test('legacy databases are migrated preserving rows, keys and historic ids', () 
     legacy.exec(`
       PRAGMA foreign_keys = ON;
       ${LEGACY_USERS}
+      ALTER TABLE users ADD COLUMN custom_label TEXT NOT NULL DEFAULT 'AUTOINCREMENT' CHECK (length(custom_label) > 0);
+      ALTER TABLE users ADD COLUMN custom_upper TEXT GENERATED ALWAYS AS (upper(custom_label)) VIRTUAL;
+      CREATE UNIQUE INDEX custom_label_unique ON users(custom_label) WHERE custom_label != 'AUTOINCREMENT';
+      CREATE VIEW custom_users AS SELECT id, custom_label FROM users;
+      CREATE TABLE user_changes (user_id INTEGER, label TEXT);
+      CREATE TRIGGER custom_label_change AFTER UPDATE OF custom_label ON users
+        BEGIN INSERT INTO user_changes (user_id, label) VALUES (NEW.id, NEW.custom_label); END;
       CREATE UNIQUE INDEX users_oidc_identity
         ON users (oidc_issuer, oidc_subject) WHERE oidc_subject IS NOT NULL;
       CREATE TABLE vms (
@@ -191,6 +215,7 @@ test('legacy databases are migrated preserving rows, keys and historic ids', () 
       INSERT INTO backups (volid, vmid, user_id, storage, kind)
         VALUES ('pbs:backup/vm/101/a', 101, 9, 'pbs', 'manual');
       INSERT INTO legacy_events (user_id, note) VALUES (11, 'deleted account reference');
+      UPDATE users SET custom_label = 'preserved' WHERE id = 1;
     `);
     legacy.close();
 
@@ -202,6 +227,8 @@ test('legacy databases are migrated preserving rows, keys and historic ids', () 
       const tokens = db.prepare('SELECT id, user_id FROM mcp_tokens').all();
       const audit = db.prepare('SELECT user_id, action FROM audit_log').all();
       const backups = db.prepare('SELECT volid, user_id FROM backups').all();
+      const custom = db.prepare('SELECT custom_label, custom_upper FROM users WHERE id = 1').get();
+      const view = db.prepare('SELECT id, custom_label FROM custom_users WHERE id = 1').get();
       const indexes = db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'users' AND sql IS NOT NULL").all();
       const seqBefore = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'users'").get()?.seq ?? null;
       const id = Number(db.prepare(
@@ -214,7 +241,12 @@ test('legacy databases are migrated preserving rows, keys and historic ids', () 
       } catch (err) {
         uniqueOk = /UNIQUE/i.test(err.message);
       }
-      console.log(JSON.stringify({ sql, users, vms, passkeys, tokens, audit, backups, indexes, seqBefore, id, fk, check, uniqueOk }));
+      db.prepare("UPDATE users SET custom_label = 'updated' WHERE id = 1").run();
+      const changes = db.prepare('SELECT user_id, label FROM user_changes ORDER BY rowid').all();
+      let customUniqueOk = false;
+      try { db.prepare("UPDATE users SET custom_label = 'updated' WHERE id = 2").run(); }
+      catch (err) { customUniqueOk = /UNIQUE/i.test(err.message); }
+      console.log(JSON.stringify({ sql, users, vms, passkeys, tokens, audit, backups, custom, view, changes, customUniqueOk, indexes, seqBefore, id, fk, check, uniqueOk }));
     `);
     const r = JSON.parse(out);
     assert.match(r.sql, /\bAUTOINCREMENT\b/i);
@@ -233,6 +265,10 @@ test('legacy databases are migrated preserving rows, keys and historic ids', () 
     assert.deepEqual(r.tokens, [{ id: 1, user_id: 2 }]);
     assert.deepEqual(r.audit, [{ user_id: 7, action: 'admin_user_create' }]);
     assert.deepEqual(r.backups, [{ volid: 'pbs:backup/vm/101/a', user_id: 9 }]);
+    assert.deepEqual(r.custom, { custom_label: 'preserved', custom_upper: 'PRESERVED' });
+    assert.deepEqual(r.view, { id: 1, custom_label: 'preserved' });
+    assert.deepEqual(r.changes, [{ user_id: 1, label: 'preserved' }, { user_id: 1, label: 'updated' }]);
+    assert.equal(r.customUniqueOk, true);
     assert.ok(r.indexes.some((i) => i.name === 'users_oidc_identity'));
     assert.equal(r.seqBefore, 11);
     assert.equal(r.id, 12);
@@ -255,6 +291,147 @@ test('legacy databases are migrated preserving rows, keys and historic ids', () 
     assert.equal(again.users, 3);
     assert.equal(again.vms, 2);
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('unsupported schemas and a preexisting temporary table fail without discarding data', () => {
+  const dir = tempDir();
+  try {
+    for (const kind of ['unsupported', 'collision']) {
+      const dbPath = path.join(dir, `${kind}.db`);
+      const legacy = new DatabaseSync(dbPath);
+      if (kind === 'unsupported') {
+        legacy.exec(`CREATE TABLE users (email TEXT UNIQUE, id INTEGER PRIMARY KEY, password_hash TEXT);
+          INSERT INTO users VALUES ('keep@example.com', 8, 'hash');`);
+      } else {
+        legacy.exec(`${LEGACY_USERS}
+          INSERT INTO users (id, email, password_hash) VALUES (8, 'keep@example.com', 'hash');
+          CREATE TABLE users_new (note TEXT);
+          INSERT INTO users_new VALUES ('keep me');`);
+      }
+      legacy.close();
+      assert.throws(() => runPanel(dbPath, ''), kind === 'unsupported' ? /unsupported table schema/ : /already exists/);
+      const inspect = new DatabaseSync(dbPath);
+      assert.equal(inspect.prepare('SELECT email FROM users WHERE id = 8').get().email, 'keep@example.com');
+      if (kind === 'collision') assert.equal(inspect.prepare('SELECT note FROM users_new').get().note, 'keep me');
+      inspect.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('migration retains a known historic id above JavaScript safe integer range', () => {
+  const dir = tempDir();
+  try {
+    const dbPath = path.join(dir, 'panel.db');
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`${LEGACY_USERS}
+      INSERT INTO users (id, email, password_hash) VALUES (1, 'keep@example.com', 'hash');
+      CREATE TABLE historic_events (user_id INTEGER);
+      INSERT INTO historic_events VALUES (9007199254740993);`);
+    legacy.close();
+    const result = JSON.parse(runPanel(dbPath, `
+      const before = db.prepare("SELECT CAST(seq AS TEXT) AS seq FROM sqlite_sequence WHERE name = 'users'").get().seq;
+      db.exec("INSERT INTO users (email, password_hash) VALUES ('next@example.com', 'hash')");
+      const next = db.prepare('SELECT CAST(last_insert_rowid() AS TEXT) AS id').get().id;
+      console.log(JSON.stringify({ before, next }));
+    `));
+    assert.deepEqual(result, { before: '9007199254740993', next: '9007199254740994' });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('migration also retains an existing users sequence above all remaining rows', () => {
+  const dir = tempDir();
+  try {
+    const dbPath = path.join(dir, 'panel.db');
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`${LEGACY_USERS}
+      INSERT INTO users (id, email, password_hash) VALUES (1, 'keep@example.com', 'hash');
+      CREATE TABLE other_sequence (id INTEGER PRIMARY KEY AUTOINCREMENT);
+      INSERT INTO sqlite_sequence (name, seq) VALUES ('users', 40);`);
+    legacy.close();
+    const result = JSON.parse(runPanel(dbPath, `
+      const seq = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'users'").get().seq;
+      const id = Number(db.prepare("INSERT INTO users (email, password_hash) VALUES ('next@example.com', 'hash')").run().lastInsertRowid);
+      console.log(JSON.stringify({ seq, id }));
+    `));
+    assert.deepEqual(result, { seq: 40, id: 41 });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('concurrent starts serialize migration and keep the allocation sequence', async () => {
+  const dir = tempDir();
+  let lock;
+  try {
+    const dbPath = path.join(dir, 'panel.db');
+    // Fill out all other tables first so the test isolates the users migration.
+    runPanel(dbPath, `
+      db.prepare("INSERT INTO users (email, password_hash) VALUES ('existing@example.com', 'hash')").run();
+    `);
+    lock = new DatabaseSync(dbPath);
+    lock.exec('PRAGMA foreign_keys = OFF;');
+    const schema = lock.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'").get().sql;
+    const legacySql = schema.replace(/^CREATE TABLE (?:"users"|users)/i, 'CREATE TABLE users_legacy')
+      .replace(/\bAUTOINCREMENT\b/i, '');
+    lock.exec(`BEGIN IMMEDIATE; ${legacySql}; INSERT INTO users_legacy SELECT * FROM users;
+      DROP TABLE users; ALTER TABLE users_legacy RENAME TO users; COMMIT;`);
+
+    lock.exec('BEGIN IMMEDIATE;');
+    const children = ['first', 'second'].map((name) => runPanelAsync(dbPath, `
+      const id = Number(db.prepare("INSERT INTO users (email, password_hash) VALUES ('${name}@example.com', 'hash')").run().lastInsertRowid);
+      db.prepare('DELETE FROM users WHERE id = ?').run(id);
+      console.log(JSON.stringify({ id }));
+    `));
+    // Both processes start while the write lock is held, then compete for it.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    lock.exec('COMMIT;');
+    const ids = (await Promise.all(children)).map((out) => JSON.parse(out).id).sort((a, b) => a - b);
+    assert.deepEqual(ids, [2, 3]);
+    const after = JSON.parse(runPanel(dbPath, `
+      const id = Number(db.prepare("INSERT INTO users (email, password_hash) VALUES ('after@example.com', 'hash')").run().lastInsertRowid);
+      console.log(JSON.stringify({ id, check: db.prepare('PRAGMA foreign_key_check').all() }));
+    `));
+    assert.deepEqual(after, { id: 4, check: [] });
+  } finally {
+    lock?.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('concurrent starts also finish the remaining migrations on an older database', async () => {
+  const dir = tempDir();
+  let lock;
+  try {
+    const dbPath = path.join(dir, 'panel.db');
+    lock = new DatabaseSync(dbPath);
+    lock.exec(`PRAGMA journal_mode = WAL;
+      ${LEGACY_USERS}
+      ALTER TABLE users ADD COLUMN custom_data TEXT;
+      INSERT INTO users (id, email, password_hash, custom_data) VALUES (1, 'existing@example.com', 'hash', 'preserved');
+      BEGIN IMMEDIATE;`);
+    const children = ['first', 'second'].map((name) => runPanelAsync(dbPath, `
+      const id = Number(db.prepare("INSERT INTO users (email, password_hash) VALUES ('${name}@example.com', 'hash')").run().lastInsertRowid);
+      console.log(JSON.stringify({ id }));
+    `));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    lock.exec('COMMIT;');
+    const ids = (await Promise.all(children)).map((out) => JSON.parse(out).id).sort((a, b) => a - b);
+    assert.deepEqual(ids, [2, 3]);
+    const result = JSON.parse(runPanel(dbPath, `
+      console.log(JSON.stringify({
+        data: db.prepare('SELECT custom_data FROM users WHERE id = 1').get().custom_data,
+        check: db.prepare('PRAGMA foreign_key_check').all(),
+      }));
+    `));
+    assert.deepEqual(result, { data: 'preserved', check: [] });
+  } finally {
+    lock?.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
