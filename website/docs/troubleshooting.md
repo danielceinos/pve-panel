@@ -7,7 +7,7 @@ The **Activity** tab in the admin interface records the exact reason of most fai
 (sign-ins, provisioning, deletions). Check it first.
 
 If something doesn't work at all (creating servers, networks, the VPN), run the
-[Setup check](./administration/setup-check): it finds missing Proxmox rights, broken
+[Setup check](./administration/setup-check.md): it finds missing Proxmox rights, broken
 templates and an inactive firewall, and shows the command that fixes each.
 
 ## Guest agent errors
@@ -34,7 +34,9 @@ instead the panel checks whether Tailscale is really connected or disconnected.
 | Servers get no IP address, isolation or outgoing block doesn't work | [Customer networks](networking/customer-networks.md) |
 | VPN device doesn't connect | [WireGuard VPN](networking/wireguard-vpn.md) |
 | Windows server stops at the welcome screens, template issues | [Templates](guides/templates.md) |
+| "Network isolation: …" when starting a server, opening its console or uploading files | [Customer networks](networking/customer-networks.md) — for servers you assigned, the Setup check shows the setting |
 | Files can't be uploaded to a server, Red Hat and AlmaLinux servers | [File uploads](features/file-uploads.md) |
+| No **Files** tab on a server's page | Containers have none. If virtual machines have none either, uploads are off (`UPLOAD_MAX_MB=0`) or the original project is installed: see [Coming from the original project](administration/updates.md#coming-from-the-original-project) |
 | Single sign-on fails ("couldn't be completed in this browser", "unavailable") | [Single sign-on](security/single-sign-on.md) |
 | 2FA codes rejected | [Two-factor authentication](security/two-factor.md) — check the host clock |
 | Portainer container starts without settings | [Prebuilt image and Portainer](installation/prebuilt-image.md) |
@@ -44,6 +46,8 @@ instead the panel checks whether Tailscale is really connected or disconnected.
 
 ## Reporting a problem
 
-Open an issue at [github.com/sebastianflint/pve-panel/issues](https://github.com/sebastianflint/pve-panel/issues)
+This repository has no issue tracker; send fixes as a
+[pull request](https://github.com/danielceinos/pve-panel/pulls). If a problem also occurs in the
+original project, report it [there](https://github.com/sebastianflint/pve-panel/issues)
 with the Proxmox VE version, deployment method, PVE Panel version (admin → **About**),
 relevant logs and the exact error. Never include tokens, passwords or secrets.

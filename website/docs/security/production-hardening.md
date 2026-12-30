@@ -132,9 +132,10 @@ backups.
 
 - In production, select a reviewed release containing the required security
   fixes and pin its image digest in `PANEL_IMAGE`. Avoid `latest` and `edge`;
-  tags can move. Do not deploy the known-vulnerable 1.17.0 release.
+  tags can move. Do not deploy release 1.17.0 of the original project: it has
+  known vulnerabilities.
 - Verify the image attestation
-  (`gh attestation verify oci://ghcr.io/sebastianflint/pve-panel:<tag> --owner sebastianflint`)
+  (`gh attestation verify oci://ghcr.io/<owner>/pve-panel:<tag> --owner <owner>`)
   and keep the previous pinned image for rollback.
 - Update on purpose after reading release notes, then repeat the acceptance
   checks above. Keep the host, Docker, Proxmox, Node.js (native installs) and

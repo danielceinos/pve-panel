@@ -34,7 +34,7 @@ in the repository): white sheets on a faintly tinted paper, one ink color for al
 a single action color for buttons, links and the current item. A scheme chooses the paper
 tint and the action color; fonts, shapes and status colors are the same in every scheme.
 
-![The five color schemes in light mode (top) and dark mode (bottom)](/color-schemes.png)
+![The five color schemes in light mode (top) and dark mode (bottom)](../../../docs/screenshots/color-schemes.png)
 
 | Scheme | Look |
 |---|---|
@@ -44,7 +44,7 @@ tint and the action color; fonts, shapes and status colors are the same in every
 | **Orchid** | violet on lilac paper |
 | **Graphite** | teal on grey paper |
 
-![Appearance settings](/appearance-settings.png)
+![Appearance settings](../../../docs/screenshots/appearance-settings.png)
 
 - Click a scheme to **preview** it on your admin page; **Save for everyone** applies it.
   Open pages pick it up when they reload.

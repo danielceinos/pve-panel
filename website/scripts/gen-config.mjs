@@ -15,7 +15,7 @@ const TOPICS = [
   ['Proxmox connection', /^PVE_/],
   ['Panel, ports and security', /^(PORT|HOST|ADMIN_PORT|ADMIN_HOST|JWT_SECRET|COOKIE_SECURE|TRUSTED_PROXIES|ADMIN_TRUSTED_PROXIES|DB_PATH|PANEL_PUBLIC_URL|ADMIN_PUBLIC_URL|INITIAL_ADMIN_)/],
   ['Sign-in: passwords, passkeys and single sign-on', /^(PASSWORD_LOGIN_|OIDC_|PASSKEYS_)/],
-  ['Customer networks', /^(CUSTOMER_|SDN_)/],
+  ['Customer networks', /^(CUSTOMER_|SDN_|TRUST_)/],
   ['WireGuard VPN', /^VPN_/],
   ['Tailscale', /^TAILSCALE_/],
   ['Windows and guest agent', /^(WINDOWS_|AGENT_|WINUPDATE_)/],
@@ -59,7 +59,7 @@ title: Configuration (.env)
 sidebar_position: 1
 ---
 
-All settings of the panel, generated from [\`example.env\`](https://github.com/sebastianflint/pve-panel/blob/main/example.env).
+All settings of the panel, generated from [\`example.env\`](https://github.com/danielceinos/pve-panel/blob/main/example.env).
 Copy that file to \`.env\` and adjust it. Email settings are made in the admin interface
 (**Settings**), not here.
 

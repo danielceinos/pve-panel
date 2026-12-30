@@ -13,7 +13,7 @@ template's setup to "Cloud-init (Linux)".
 
 The template must boot straight to the login screen after cloning, without any
 setup questions. That's what the sysprep answer file does; the project ships one
-in [`docs/windows/unattend.xml`](https://github.com/sebastianflint/pve-panel/blob/main/docs/windows/unattend.xml) that answers every
+in [`docs/windows/unattend.xml`](https://github.com/danielceinos/pve-panel/blob/main/docs/windows/unattend.xml) that answers every
 welcome (OOBE) screen: license terms, product key, region and keyboard, and the
 Administrator password.
 
@@ -90,7 +90,7 @@ Besides VM templates, customers can create **containers** from the container ima
 Proxmox downloads (the *CT Templates* of a storage, e.g. Debian, Ubuntu, Alpine).
 Nothing has to be prepared: the panel builds each container straight from the image file.
 
-![Creating a container](/container-create.png)
+![Creating a container](../../../docs/screenshots/container-create.png)
 
 **Offer an image**
 
@@ -126,7 +126,7 @@ are created there. Images on shared storage (NFS, CephFS) can be used on every n
 
 **Rights:** besides the rights for creating servers, the panel needs `Datastore.Audit`
 on the storage the image is on (e.g. `/storage/local`) and `Datastore.AllocateSpace`
-on the disk storage — see [Prepare Proxmox VE](../installation/proxmox). The
-[Setup check](../administration/setup-check) shows a missing right, and an offered
+on the disk storage — see [Prepare Proxmox VE](../installation/proxmox.md). The
+[Setup check](../administration/setup-check.md) shows a missing right, and an offered
 image whose file was deleted in Proxmox.
 

@@ -7,7 +7,7 @@ Customers back up their servers, restore them, and — with a **Proxmox Backup S
 (PBS) — browse a backup and download single files, all from the **Backups** tab of the
 server page.
 
-![Backups tab](/backups.png)
+![Backups tab](../../../docs/screenshots/backups.png)
 
 ## What customers can do
 
@@ -19,7 +19,7 @@ server page.
 | **Restore** | Replaces the whole server with the backup. By default the current state is backed up first, so a restore can be undone. The server is stopped for the restore and started again afterwards if it was running. |
 | **Delete** | Removes a backup they made. |
 
-![Browsing the files in a backup](/backup-files.png)
+![Browsing the files in a backup](../../../docs/screenshots/backup-files.png)
 
 ## Setting it up
 
@@ -52,7 +52,7 @@ A restore also creates the server's disks again, so the panel needs
 `Datastore.AllocateSpace` on the storage the server's disks are on. If customers create
 servers, that's already the case.
 
-The [Setup check](../administration/setup-check) shows which of these rights are missing.
+The [Setup check](../administration/setup-check.md) shows which of these rights are missing.
 
 ### 3. Switch it on
 

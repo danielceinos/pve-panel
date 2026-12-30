@@ -115,8 +115,8 @@ export function nicModel(net0) {
 
 // The panel owns the firewall of customer-created guests. Do not rely on
 // comments: compare ordered rules and exact ipset contents before every start.
-function isolationError(message) {
-  const err = new Error(`Network isolation: ${message}. Contact your provider.`);
+function isolationError(message, hint = '') {
+  const err = new Error(`Network isolation: ${message}. Contact your provider${hint}.`);
   err.statusCode = 409;
   err.expose = true;
   return err;
@@ -124,7 +124,9 @@ function isolationError(message) {
 
 export function requireNetworkMode(row = null) {
   if (row && !row.created_by_customer) {
-    if (!config.network.trustAssigned) throw isolationError('this assigned server needs provider-verified isolation');
+    if (!config.network.trustAssigned) {
+      throw isolationError("your provider hasn't confirmed that this server's network is isolated", ': the setup check shows them how');
+    }
     return false;
   }
   if (!config.network.enabled) {

@@ -17,12 +17,8 @@ Give users a clean, secure interface to manage **only their own virtual machines
 [![Node.js](https://img.shields.io/badge/Node.js-22.13%2B-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Docker](https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
 [![OIDC](https://img.shields.io/badge/Auth-OIDC%20%2B%202FA-6C63FF)](#-authentication)
-[![GHCR](https://img.shields.io/badge/Image-ghcr.io-181717?logo=github)](https://github.com/sebastianflint/pve-panel/pkgs/container/pve-panel)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/sebastianflint/pve-panel?label=Release)](https://github.com/sebastianflint/pve-panel/releases)
-[![Build & tests](https://github.com/sebastianflint/pve-panel/actions/workflows/docker-publish.yml/badge.svg?branch=main)](https://github.com/sebastianflint/pve-panel/actions/workflows/docker-publish.yml)
-[![CodeQL](https://github.com/sebastianflint/pve-panel/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/sebastianflint/pve-panel/actions/workflows/codeql.yml)
-[![Docs](https://img.shields.io/badge/Docs-website-3558E6)](https://sebastianflint.github.io/pve-panel/)
+[![Docs](https://img.shields.io/badge/Docs-in%20this%20repository-3558E6)](website/docs/intro.md)
 [![AI-assisted](https://img.shields.io/badge/Built%20with-AI%20assistance-8A2BE2)](#-ai-assisted-development)
 
 [Features](#-features) ·
@@ -36,11 +32,15 @@ Give users a clean, secure interface to manage **only their own virtual machines
 [Security](#️-security-model) ·
 [AI use](#-ai-assisted-development) ·
 [License](#-license) ·
-[Documentation](https://sebastianflint.github.io/pve-panel/)
+[Documentation](website/docs/intro.md)
 
 </div>
 
 ---
+
+> **This is a fork** of [sebastianflint/pve-panel](https://github.com/sebastianflint/pve-panel) with drag and drop file uploads and
+> additional security fixes. [Install it from this repository](#-quick-start): the container image, the
+> releases and the documentation website of the original project belong to another version, without them.
 
 ## Overview
 
@@ -77,7 +77,7 @@ The browser **never communicates directly with Proxmox VE** and never receives t
 
 The customer and administration portals run as **separate web servers** in the same process. They use separate session cookies and signing keys, and the customer-facing server does not expose administrator routes.
 
-> 📘 This README is the overview. Every setup step, permission, firewall rule and troubleshooting tip is in the **[documentation](https://sebastianflint.github.io/pve-panel/)**.
+> 📘 This README is the overview. Every setup step, permission, firewall rule and troubleshooting tip is in the **[documentation](website/docs/intro.md)**.
 
 ---
 
@@ -89,7 +89,7 @@ PVE Panel was built with substantial help from an AI assistant (**Claude by Anth
 
 - most of the source code (backend, customer and admin portals, scripts)
 - the Docker, Compose and GitHub Actions setup
-- the documentation, the README and the [documentation website](https://sebastianflint.github.io/pve-panel/)
+- the documentation, the README and the [documentation website](website)
 - automated tests during development, largely against simulated Proxmox, guest-agent, SMTP and WireGuard environments and a certified test OpenID provider
 - the screenshots, taken from such a test environment with sample data
 
@@ -274,6 +274,15 @@ Store the generated token secret securely.
 > (or group) and also to the token with `--tokens 'panel@pve!panel'`. Check
 > both with `pveum user permissions` and `pveum user token permissions`.
 
+**File uploads** are on by default and need one more right, because the panel writes the
+files through the guest agent:
+
+```bash
+pveum role modify PanelCustomer --append 1 --privs "VM.GuestAgent.Unrestricted"
+```
+
+Without uploads, leave it out and set `UPLOAD_MAX_MB=0` in `.env`.
+
 Do not use `root@pam` or a broad administrator role. Add only the rights for
 the features you enable. Use the **Setup check** as a starting point and review
 effective permissions and inherited ACLs independently.
@@ -355,17 +364,15 @@ pveum acl modify / --users panel@pve --roles PanelAudit --propagate 0
 pveum acl modify /nodes/<node> --users panel@pve --roles PanelAudit --propagate 0
 ```
 
-Full list with explanations: [Prepare Proxmox VE](https://sebastianflint.github.io/pve-panel/docs/installation/proxmox).
+Full list with explanations: [Prepare Proxmox VE](website/docs/installation/proxmox.md).
 
 ---
 
 ## 2. Configure PVE Panel
 
 ```bash
-git clone https://github.com/sebastianflint/pve-panel.git
+git clone https://github.com/danielceinos/pve-panel.git
 cd pve-panel
-
-npm install
 cp example.env .env
 ```
 
@@ -377,15 +384,28 @@ PVE_TOKEN_ID=panel@pve!panel
 PVE_TOKEN_SECRET=your-token-secret
 # Paste the output of: openssl rand -base64 48
 JWT_SECRET=
+# Servers you assign yourself stay blocked until you set this to true; see below
+TRUST_ASSIGNED_NETWORKS=false
 ```
+
+**Servers you assign yourself:** customers can see them, but not start them, open their
+console or upload files, until you set `TRUST_ASSIGNED_NETWORKS=true`. With it you confirm
+that these servers can reach neither other customers nor your internal networks. The panel
+can't check that; see [Customer network isolation](#-customer-network-isolation).
+
+**Certificate:** Proxmox signs its own certificate unless you installed another one. Copy
+`/etc/pve/pve-root-ca.pem` from a Proxmox node to the panel and set `PVE_CA_FILE` to that file
+([with Docker](website/docs/installation/docker.md), it also has to be mounted).
 
 The panel refuses to start with an empty, short or placeholder `JWT_SECRET` and
 never generates or replaces it for you. Changing it later signs everyone out and
 makes stored two-factor and SMTP secrets unreadable; set those up again afterwards.
 
-Create the first administrator:
+**With Docker**, go on with [Docker Compose](#docker-compose). **Without Docker**, install the
+dependencies and create the first administrator:
 
 ```bash
+npm ci
 npm run user:create -- admin@example.com 'a-long-password' --admin
 ```
 
@@ -424,13 +444,32 @@ COOKIE_SECURE=false
 
 ---
 
+## 3. Assign a server and upload a file
+
+1. In the admin portal, add a customer under **Customers** and assign a virtual machine to them under **Servers**.
+2. Run the **Setup check**. It finds missing rights and blocked servers, and shows what to do.
+3. Sign in to the customer portal as this customer, open the server and drop a file on its page.
+
+If a server can't take files, its **Files** tab says why. It needs all of these:
+
+| | |
+|---|---|
+| **Server** | A running virtual machine with the QEMU guest agent: installed in the server and switched on in Proxmox (**Options → QEMU Guest Agent**). Containers can't take files |
+| **Right in Proxmox** | `VM.GuestAgent.Unrestricted` on the customer pool (step 1) |
+| **Network** | For servers you assign: `TRUST_ASSIGNED_NETWORKS=true` (step 2) |
+
+After every change in `.env`, restart the panel. With Docker, run `docker compose up -d` instead:
+`docker compose restart` keeps the old settings.
+
+---
+
 ## 🐳 Deployment
 
 ### Docker Compose
 
+In the folder you cloned, with your settings in `.env` ([step 2](#2-configure-pve-panel)):
+
 ```bash
-cp example.env .env
-# fill in PVE_* and a long random JWT_SECRET (openssl rand -base64 48)
 docker compose up -d --build
 ```
 
@@ -457,33 +496,28 @@ INITIAL_ADMIN_PASSWORD=replace-me
 
 Remove `INITIAL_ADMIN_PASSWORD` after the initial account has been created.
 
-### Prebuilt image
+### Your own prebuilt image
 
-Published container image:
+This repository publishes no image. If you don't want to build the panel on the server or NAS,
+let GitHub build the image in your own fork: see [Prebuilt image and Portainer](website/docs/installation/prebuilt-image.md).
+The included workflow builds `amd64` and `arm64` images from `main` and release tags, with an SBOM and signed build provenance.
 
-```text
-ghcr.io/sebastianflint/pve-panel
-```
-
-The GitHub workflow builds `amd64` and `arm64` images from `main` and release tags, with an SBOM and signed build provenance.
-
-For a server or NAS deployment, use one of:
+Then use one of these files:
 
 | File | For |
 |---|---|
 | `deploy/docker-compose.yml` | Docker Compose, UGREEN Docker app (reads `.env`) |
 | `deploy/docker-compose.portainer.yml` | Portainer stacks (reads the stack's variables) |
 
-The image defaults to `ghcr.io/sebastianflint/pve-panel:latest`. For production,
-pin an exact release tag (or an image digest):
+Both need your image in `PANEL_IMAGE`. For production, pin an exact release tag (or an image digest):
 
 ```env
-PANEL_IMAGE=ghcr.io/sebastianflint/pve-panel@sha256:<reviewed-image-digest>
+PANEL_IMAGE=ghcr.io/<your GitHub name>/pve-panel@sha256:<reviewed-image-digest>
 ```
 
 Replace the placeholder with the digest of a reviewed release containing the
-required fixes. Do not deploy the known-vulnerable 1.17.0 release. Tags can
-move. Keep the previous pinned image for rollback. Then deploy:
+required fixes. Do not deploy release 1.17.0 of the original project: it has known
+vulnerabilities. Tags can move. Keep the previous pinned image for rollback. Then deploy:
 
 ```bash
 docker compose up -d
@@ -540,7 +574,7 @@ A typical deployment directory is:
 /volume1/docker/pve-panel
 ```
 
-For a prebuilt-image deployment, place the deployment `docker-compose.yml` and `.env` in the directory and create a Docker Project in UGOS (**Docker → Project → Create**).
+Copy the project and your `.env` into the directory and create a Docker Project in UGOS (**Docker → Project → Create**): see [UGREEN NAS](website/docs/installation/ugreen-nas.md).
 
 Add the NAS's IP to the Proxmox `management` IPSet so the panel can reach the Proxmox API.
 
@@ -552,7 +586,7 @@ The running version is stamped into the image by the release workflow — nothin
 
 - **Admin portal:** version badge in the top bar (a dot = update available) and an **About** tab with version, commit, build date, uptime and update instructions
 - **Customer portal:** the version number in the sidebar and on the Account page (`SHOW_VERSION_TO_CUSTOMERS=false` hides it)
-- **Update check:** asks GitHub for the latest release, at most every 6 hours (`UPDATE_CHECK=false` turns it off)
+- **Update check:** asks GitHub for the latest release of this repository, at most every 6 hours (`UPDATE_CHECK=false` turns it off)
 
 ### Publishing a release
 
@@ -580,13 +614,18 @@ Pushes to `main` without a tag build development versions such as `1.2.0-dev.a1b
 
 ### Updating a deployment
 
+Back up the database first. Then, in the folder of the panel:
+
 | Deployment | Update |
 |---|---|
-| Portainer | Stacks → your stack → **Update the stack** with *Re-pull image and redeploy* |
-| UGREEN Docker app | Project → your project → redeploy |
-| Command line | `docker compose pull && docker compose up -d` |
+| Docker Compose | `git pull && docker compose up -d --build` |
+| Without Docker | `git pull && npm ci`, then restart the panel |
+| Your own image, command line | `docker compose pull && docker compose up -d` |
+| Your own image, Portainer | Stacks → your stack → **Update the stack** with *Re-pull image and redeploy* |
 
-Data stays in the volume; database changes are applied automatically at start.
+A folder cloned from the original project needs a few more steps: see [Coming from the original project](website/docs/administration/updates.md#coming-from-the-original-project).
+
+Your data stays where it is; database changes are applied automatically at start.
 
 ---
 
@@ -785,7 +824,7 @@ Sign in with **fingerprint, face, device PIN or a security key** — no email, p
 - needs a domain name over https (or `localhost`), not a bare IP address
 - administrators can remove a user's passkeys (lost device)
 
-Details: [Passkeys](https://sebastianflint.github.io/pve-panel/docs/security/passkeys).
+Details: [Passkeys](website/docs/security/passkeys.md).
 
 ### MCP access
 
@@ -801,7 +840,7 @@ Connect AI assistants to the customer panel through the **Model Context Protocol
 - tools cover servers, power actions, snapshots, backups, templates, tasks and the account
 - tokens follow the same ownership rules, plan limits and audit log as the browser; the admin API is not exposed
 
-Details: [MCP access](https://sebastianflint.github.io/pve-panel/docs/features/mcp).
+Details: [MCP access](website/docs/features/mcp.md).
 
 ### OpenID Connect / SSO
 
@@ -851,7 +890,7 @@ Only the panel needs to reach the provider (outbound HTTPS); the provider never 
 > `OIDC_REQUIRE_VERIFIED_EMAIL` to work around this: initial account linking
 > uses email, and a domain allowlist does not prove that an identity owns a
 > mutable email address. Use local sign-in with 2FA or a provider that sends a
-> verified email claim. See [single sign-on](https://sebastianflint.github.io/pve-panel/docs/security/single-sign-on).
+> verified email claim. See [single sign-on](website/docs/security/single-sign-on.md).
 
 Once SSO is validated, local password login can optionally be disabled independently for each portal.
 
@@ -907,7 +946,7 @@ Daily/weekly ─┴─ queue ─ vzdump ─ PBS ─┤
 - **privacy:** customers see only panel backups verified for their current server assignment
 - provider backups and older backups without verifiable attribution stay provider-only
 - the panel uses the Proxmox API only; it never holds PBS credentials
-- by default, deleting a server retains its backups. Keep additional copies offsite that the panel cannot delete. Back up the panel database separately (see [Production hardening](https://sebastianflint.github.io/pve-panel/docs/security/production-hardening))
+- by default, deleting a server retains its backups. Keep additional copies offsite that the panel cannot delete. Back up the panel database separately (see [Production hardening](website/docs/security/production-hardening.md))
 
 Switch it on under **Settings → Backups** after adding the rights:
 
@@ -917,7 +956,7 @@ pveum role add PanelBackup --privs "Datastore.AllocateSpace Datastore.Audit"
 pveum acl modify /storage/pbs --users panel@pve --roles PanelBackup
 ```
 
-Details: [Backups](https://sebastianflint.github.io/pve-panel/docs/features/backups).
+Details: [Backups](website/docs/features/backups.md).
 
 ---
 
@@ -932,7 +971,7 @@ Customers install the latest Windows updates from the server page — **Updates*
 
 Runs through the QEMU guest agent and Windows' own update API; respects WSUS/group policy. Switch it off under **Settings → Windows updates**.
 
-Details: [Windows updates](https://sebastianflint.github.io/pve-panel/docs/features/windows-updates).
+Details: [Windows updates](website/docs/features/windows-updates.md).
 
 ---
 
@@ -948,7 +987,7 @@ Customers drop files anywhere on a server's page, and they land **inside the ser
 
 Extra right: `VM.GuestAgent.Unrestricted` on the customer pool. As for the console, the panel first checks the server's [network isolation](#-customer-network-isolation). Uploads write with administrator rights inside the server — switch them off if customers must not be administrators of the servers you assign.
 
-Details: [File uploads](https://sebastianflint.github.io/pve-panel/docs/features/file-uploads).
+Details: [File uploads](website/docs/features/file-uploads.md).
 
 ---
 
@@ -966,7 +1005,7 @@ Reminders (7 / 1 days) ──► Expired: stopped ──► Grace period (14 day
 - nothing is deleted without an email warning; deletions can be paused globally
 - reminders, notices and a daily admin summary by email
 
-Details: [Server expiry](https://sebastianflint.github.io/pve-panel/docs/administration/expiry).
+Details: [Server expiry](website/docs/administration/expiry.md).
 
 ---
 
@@ -995,7 +1034,7 @@ Details: [Server expiry](https://sebastianflint.github.io/pve-panel/docs/adminis
 - runs on demand and **automatically every day** (`SETUP_CHECK_HOURS`); administrators get an **email only when a problem is new**
 - the tab shows the number of open problems
 
-Details: [Setup check](https://sebastianflint.github.io/pve-panel/docs/administration/setup-check).
+Details: [Setup check](website/docs/administration/setup-check.md).
 
 ---
 
@@ -1082,7 +1121,7 @@ Besides VM templates, customers can create **containers** straight from the imag
 
 Extra right: `Datastore.Audit` on the storage with the images (e.g. `/storage/local`).
 
-Details: [Templates and container images](https://sebastianflint.github.io/pve-panel/docs/guides/templates#container-images-lxc).
+Details: [Templates and container images](website/docs/guides/templates.md#container-images-lxc).
 
 ---
 
@@ -1131,7 +1170,7 @@ Customers can:
 
 Private keys are shown once and are not retained by the panel.
 
-The gateway is prepared once with `docs/vpn/setup-gateway.sh` — see the [documentation](https://sebastianflint.github.io/pve-panel/docs/networking/wireguard-vpn) for the routing and port-forward steps.
+The gateway is prepared once with `docs/vpn/setup-gateway.sh` — see the [documentation](website/docs/networking/wireguard-vpn.md) for the routing and port-forward steps.
 
 ### Tailscale
 
@@ -1188,7 +1227,7 @@ when an account security change occurs, the user may need to start over.
 ### Production hardening
 
 Before giving customers access, follow the
-[production hardening checklist](https://sebastianflint.github.io/pve-panel/docs/security/production-hardening).
+[production hardening checklist](website/docs/security/production-hardening.md).
 In short:
 
 - Keep the admin portal on localhost, an SSH tunnel or a private VPN, isolated
@@ -1259,7 +1298,7 @@ Publish port `3001` only on `127.0.0.1` (or a private VPN address) of the host,
 and keep the panel on a dedicated Docker network, not a shared network with
 untrusted containers. Customers and customer servers must not be able to reach
 the admin port, the Docker host's services, or the Proxmox management network.
-See [Production hardening](https://sebastianflint.github.io/pve-panel/docs/security/production-hardening).
+See [Production hardening](website/docs/security/production-hardening.md).
 
 ---
 
@@ -1333,7 +1372,7 @@ or write-once storage) and store the matching `JWT_SECRET` separately in a
 secure secret store. A database backup cannot decrypt stored 2FA/SMTP secrets
 without it. Test a restore on a separate instance regularly. Customer VM backups
 in Proxmox/PBS are separate: keep an independent copy and restore test for
-those too. Full checklist: [Production hardening](https://sebastianflint.github.io/pve-panel/docs/security/production-hardening).
+those too. Full checklist: [Production hardening](website/docs/security/production-hardening.md).
 
 ---
 
@@ -1618,7 +1657,7 @@ If provisioning fails, the customer receives a visible failure state instead of 
 Before giving users access, validate the deployment on a real Proxmox cluster
 with at least two disposable test customers and test servers. Do not run
 destructive checks on live customer systems. Full acceptance checklist:
-[Production hardening](https://sebastianflint.github.io/pve-panel/docs/security/production-hardening).
+[Production hardening](website/docs/security/production-hardening.md).
 
 Confirm that:
 
@@ -1662,7 +1701,7 @@ npm test            # unit + API tests
 npm run test:e2e    # browser tests (after: npx playwright install chromium)
 ```
 
-Details: [Tests and quality](https://sebastianflint.github.io/pve-panel/docs/reference/testing).
+Details: [Tests and quality](website/docs/reference/testing.md).
 
 ---
 
@@ -1676,7 +1715,7 @@ Potential future improvements include:
 - PostgreSQL support for multi-instance deployments
 - More quota and billing-oriented functionality
 
-Contributions and ideas are welcome through GitHub Issues and Pull Requests.
+Contributions and ideas are welcome through Pull Requests.
 
 ---
 
@@ -1687,7 +1726,7 @@ Contributions are welcome.
 A typical workflow:
 
 ```bash
-git clone https://github.com/sebastianflint/pve-panel.git
+git clone https://github.com/danielceinos/pve-panel.git
 cd pve-panel
 git checkout -b feature/my-feature
 ```
@@ -1702,17 +1741,12 @@ git push origin feature/my-feature
 
 Then open a Pull Request.
 
-For larger changes, consider opening an Issue first so the design can be discussed before implementation.
-
 ---
 
 ## 🐛 Issues & feature requests
 
-Found a bug or have an idea?
-
-Use the repository issue tracker:
-
-**https://github.com/sebastianflint/pve-panel/issues**
+This repository has no issue tracker. Send fixes and ideas as a [Pull Request](https://github.com/danielceinos/pve-panel/pulls).
+If a problem also occurs in the original project, report it in [its issue tracker](https://github.com/sebastianflint/pve-panel/issues).
 
 When reporting a problem, useful information includes:
 
@@ -1754,7 +1788,7 @@ PVE Panel is released under the **[MIT License](LICENSE)** — © 2026 Sebastian
 
 You may use, copy, modify, distribute and sell it, also in commercial and closed-source setups, as long as the copyright notice and the license text stay included. The software comes **without any warranty**: you run it at your own risk (see *Project status* above).
 
-Third-party components keep their own licenses (MIT, ISC, BSD, Apache-2.0, BlueOak-1.0.0 and others; the browser console noVNC is MPL-2.0). Details: [License](https://sebastianflint.github.io/pve-panel/docs/about/license).
+Third-party components keep their own licenses (MIT, ISC, BSD, Apache-2.0, BlueOak-1.0.0 and others; the browser console noVNC is MPL-2.0). Details: [License](website/docs/about/license.md).
 
 ---
 
@@ -1764,9 +1798,8 @@ Third-party components keep their own licenses (MIT, ISC, BSD, Apache-2.0, BlueO
 
 Give customers the controls they need — while keeping the hypervisor, credentials and other customers out of reach.
 
-[⭐ Star the project](https://github.com/sebastianflint/pve-panel) ·
-[🐛 Report an issue](https://github.com/sebastianflint/pve-panel/issues) ·
-[📦 Container image](https://github.com/sebastianflint/pve-panel/pkgs/container/pve-panel) ·
-[📘 Documentation](https://sebastianflint.github.io/pve-panel/)
+[📦 Source code](https://github.com/danielceinos/pve-panel) ·
+[Original project](https://github.com/sebastianflint/pve-panel) ·
+[📘 Documentation](website/docs/intro.md)
 
 </div>

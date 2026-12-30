@@ -1,7 +1,7 @@
 # Start:   docker compose up -d --build
 # With automatic HTTPS (Caddy + Let's Encrypt), without a direct panel HTTP port:
 #          docker compose -f docker-compose.yml -f docker-compose.caddy.yml --profile https up -d --build
-# See the documentation: https://sebastianflint.github.io/pve-panel/docs/installation/docker
+# See website/docs/installation/docker.md
 
 services:
   panel:

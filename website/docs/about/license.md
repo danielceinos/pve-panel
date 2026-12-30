@@ -20,12 +20,12 @@ a product on it is all allowed. You don't have to publish your changes (but pull
 requests are welcome).
 
 Because PVE Panel controls servers, networks and access, read
-[Security model](../security/security-model) and test customer isolation before using it
+[Security model](../security/security-model.md) and test customer isolation before using it
 in production. The license's "no warranty" clause applies in full.
 
 ## The license text
 
-The binding text is the [LICENSE](https://github.com/sebastianflint/pve-panel/blob/main/LICENSE)
+The binding text is the [LICENSE](https://github.com/danielceinos/pve-panel/blob/main/LICENSE)
 file in the repository:
 
 ```text

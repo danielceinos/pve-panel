@@ -304,6 +304,17 @@ async function checkServers(c, ctx) {
       });
   }
 
+  const blocked = config.network.trustAssigned ? [] : rows.filter((r) => !r.created_by_customer);
+  if (blocked.length) {
+    c.add('servers', 'srv:blocked', 'error', `${blocked.length} assigned server${blocked.length > 1 ? 's are' : ' is'} blocked`,
+      `${list(blocked)}. Customers can't start or restart ${blocked.length > 1 ? 'them' : 'it'}, open the console or upload files `
+      + 'until you confirm that the network is isolated.', {
+        text: 'Make sure that servers you assign can reach neither other customers nor your internal networks, also over IPv6 and '
+          + 'after a restore. The panel can\'t check this. Then set this in .env and restart the panel (with Docker Compose: docker compose up -d):',
+        commands: ['TRUST_ASSIGNED_NETWORKS=true'],
+      });
+  }
+
   // What counts is the token's rights on each server (wherever they come from).
   // Proxmox only reveals a server's pool with Pool.Audit, which the panel doesn't
   // need, so a missing pool field says nothing.

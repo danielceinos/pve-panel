@@ -5,7 +5,7 @@ sidebar_position: 1
 
 Run these commands on any cluster node. They create a dedicated user with only the
 rights the panel needs. Start with **the basics**, then add the sections for the
-features you use. The [Setup check](../administration/setup-check) in the admin
+features you use. The [Setup check](../administration/setup-check.md) in the admin
 interface checks some rights and suggests commands for missing ones; review its
 suggestions and verify effective rights independently.
 
@@ -115,7 +115,7 @@ New servers are placed into the `customers` pool (`PVE_POOL`), so the panel's
 normal rights cover them automatically.
 
 **Container images (LXC):** customers can also create containers from downloaded
-images ([Templates and container images](../guides/templates#container-images-lxc)).
+images ([Templates and container images](../guides/templates.md#container-images-lxc)).
 The rights above cover them; additionally the panel reads the image file and creates
 the container's disk:
 
@@ -132,7 +132,7 @@ pveum acl modify /storage/local-lvm --users panel@pve --roles PanelStorage
 
 Needed when you offer **Windows templates** (password and computer name are set
 through the guest agent), when **Tailscale** is on (`TAILSCALE_ENABLED=true`), for
-**Windows updates** through the panel, or for [**file uploads**](../features/file-uploads)
+**Windows updates** through the panel, or for [**file uploads**](../features/file-uploads.md)
 (on by default; `UPLOAD_MAX_MB=0` switches them off):
 
 ```bash
@@ -164,7 +164,7 @@ other read permissions may also be needed. The setup check lists:
 
 Customer networks also need **host settings** — dnsmasq, a DHCP and a ping rule, and
 the **datacenter firewall switched on** (without it, customers are not isolated). Follow
-the steps in [Customer networks and isolation](../networking/customer-networks).
+the steps in [Customer networks and isolation](../networking/customer-networks.md).
 
 ## WireGuard VPN gateway
 
@@ -178,11 +178,11 @@ pveum acl modify /vms/150 --users panel@pve --roles PanelGateway
 ```
 
 The gateway stays outside the customer pool, so customers can never see or control it.
-Setting up the gateway itself: [WireGuard VPN](../networking/wireguard-vpn).
+Setting up the gateway itself: [WireGuard VPN](../networking/wireguard-vpn.md).
 
 ## Backups
 
-Only if customers should make and restore backups (see [Backups](../features/backups)).
+Only if customers should make and restore backups (see [Backups](../features/backups.md)).
 Replace `pbs` with the name of your backup storage:
 
 ```bash

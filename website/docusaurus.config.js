@@ -1,8 +1,8 @@
-// Documentation website for PVE Panel, published on GitHub Pages:
-// https://sebastianflint.github.io/pve-panel/
+// Documentation website for PVE Panel, for GitHub Pages (.github/workflows/docs.yml):
+// https://danielceinos.github.io/pve-panel/
 import { themes as prismThemes } from 'prism-react-renderer';
 
-const repo = 'https://github.com/sebastianflint/pve-panel';
+const repo = 'https://github.com/danielceinos/pve-panel';
 
 /** @type {import('@docusaurus/types').Config} */
 export default {
@@ -13,9 +13,9 @@ export default {
     { tagName: 'link', attributes: { rel: 'apple-touch-icon', href: '/pve-panel/img/apple-touch-icon.png' } },
   ],
 
-  url: 'https://sebastianflint.github.io',
+  url: 'https://danielceinos.github.io',
   baseUrl: '/pve-panel/',
-  organizationName: 'sebastianflint',
+  organizationName: 'danielceinos',
   projectName: 'pve-panel',
   trailingSlash: false,
 
@@ -88,8 +88,7 @@ export default {
             items: [
               { label: 'GitHub', href: repo },
               { label: 'Releases', href: `${repo}/releases` },
-              { label: 'Container image', href: `${repo}/pkgs/container/pve-panel` },
-              { label: 'Issues', href: `${repo}/issues` },
+              { label: 'Original project', href: 'https://github.com/sebastianflint/pve-panel' },
             ],
           },
           {

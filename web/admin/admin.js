@@ -1420,14 +1420,18 @@ export function createAdmin({ root, api, toast, fail, confirmAction, promptText,
         </div>
 
         <h2 class="h2">How to update</h2>
+        <p class="muted small">Back up the database first: <span class="mono">npm run db:backup</span>, with Docker
+          <span class="mono">docker compose exec panel npm run db:backup</span>.</p>
         <ol class="about-steps">
-          <li><strong>Portainer:</strong> Stacks, your stack, <em>Update the stack</em> with
+          <li><strong>Docker Compose</strong>, in the folder you cloned: <span class="mono">git pull && docker compose up -d --build</span></li>
+          <li><strong>Without Docker</strong>, in the folder you cloned: <span class="mono">git pull && npm ci</span>, then restart the panel.</li>
+          <li><strong>Your own image in Portainer:</strong> Stacks, your stack, <em>Update the stack</em> with
             <em>Re-pull image and redeploy</em> switched on.</li>
-          <li><strong>UGREEN Docker app:</strong> Project, your project, redeploy it (it pulls the image again).</li>
-          <li><strong>Command line:</strong> <span class="mono">docker compose pull && docker compose up -d</span></li>
+          <li><strong>Your own image elsewhere:</strong> <span class="mono">docker compose pull && docker compose up -d</span>,
+            or redeploy the project in the Docker app of your NAS.</li>
         </ol>
-        <p class="muted small">If you pinned a release in <span class="mono">PANEL_IMAGE</span>, change the version
-          there first. Your data stays in the volume; database changes are applied automatically at start.</p>
+        <p class="muted small">If you pinned a release in <span class="mono">PANEL_IMAGE</span>, change the version there first.
+          Your data stays where it is; database changes are applied automatically at start.</p>
       </div>`;
   }
 

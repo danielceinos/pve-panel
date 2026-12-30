@@ -1,5 +1,6 @@
-# Builds the Docker image and publishes it to the GitHub Container Registry:
-#   ghcr.io/sebastianflint/pve-panel  (https://github.com/sebastianflint/pve-panel)
+# Builds the Docker image and publishes it to the GitHub Container Registry as
+#   ghcr.io/<owner of the repository>/pve-panel
+# GitHub keeps the workflows of a new fork off until its owner allows them (Actions tab).
 # Tags:
 #   release tags (git tag v1.2.3): "1.2.3", "1.2", "1" and "latest"
 #   pushes to main:                "edge" (development builds, e.g. 1.2.4-dev.abc1234)

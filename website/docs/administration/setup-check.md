@@ -21,7 +21,7 @@ offered, SDN only with `CUSTOMER_NETWORKS=true`, the gateway only with `VPN_ENAB
 |---|---|
 | **Proxmox connection** | Proxmox is reachable over `https://` without following redirects and accepts the token (a TLS error points to `PVE_CA_FILE`), the Proxmox version, whether the certificate is verified (a warning only in explicit development/test mode), and whether the clocks agree (a wrong clock breaks two-factor codes). |
 | **Permissions of the API token** | The token's effective rights on the customer pool, `/vms` for creation, offered templates, storage, `/sdn`, and the VPN gateway. Also warns about broad administrator rights. Guest ownership requires Proxmox VE 9.2.33 or newer on every node. |
-| **Customer servers** | Whether assigned servers are visible in Proxmox, still have the same guest identity, and are in the configured pool when the token can verify its membership. |
+| **Customer servers** | Whether assigned servers are visible in Proxmox, still have the same guest identity, and are in the configured pool when the token can verify its membership. Also reports servers you assigned that stay blocked until you set `TRUST_ASSIGNED_NETWORKS=true`. |
 | **Templates** | Every offered template is still a template, has the guest agent enabled, has a cloud-init drive (Linux), and its target storage is active with enough free space. |
 | **Customer networks** | Some SDN, firewall and customer-created server settings, including network card firewall flags and panel rule presence. This does not prove isolation. |
 | **Remote access** | The WireGuard gateway answers through the guest agent, and `VPN_ENDPOINT` resolves. |
@@ -70,7 +70,7 @@ worse, from warning to error), every administrator gets **one email** listing on
 the new problems. Problems that stay are not emailed again; one that is fixed and
 comes back later is.
 
-- needs [email](./email-invitations) to be set up
+- needs [email](./email-invitations.md) to be set up
 - switch the emails off with *Email administrators about new problems* on the tab
 - change the interval in `.env`; `0` runs the check only when you open the tab
 

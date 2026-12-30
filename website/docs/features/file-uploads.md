@@ -7,7 +7,7 @@ Customers copy files into their servers by **dropping them on the server's page*
 remote desktop, SFTP program or VPN needed. The files go through the QEMU guest agent, so
 this works even for a server without a network connection.
 
-![The Files tab: folder, drop area and the list of uploads](/file-uploads.png)
+![The Files tab: folder, drop area and the list of uploads](../../../docs/screenshots/file-uploads.png)
 
 ## For customers
 
@@ -81,12 +81,13 @@ replaced files keep theirs.
 ## For administrators
 
 - **Right in Proxmox:** uploads need `VM.GuestAgent.Unrestricted` on the customer pool — see
-  [Prepare Proxmox VE](../installation/proxmox#guest-agent-commands-windows-tailscale-windows-updates-uploads).
+  [Prepare Proxmox VE](../installation/proxmox.md#guest-agent-commands-windows-tailscale-windows-updates-uploads).
   Without it, customers are told to ask you, and the
-  [Setup check](../administration/setup-check) warns and shows the command.
+  [Setup check](../administration/setup-check.md) warns and shows the command.
 - **Network isolation:** as for the console, the panel first checks the isolation of the
   server's network. Servers you assigned by hand need `TRUST_ASSIGNED_NETWORKS=true` — see
-  [Customer networks](../networking/customer-networks).
+  [Customer networks](../networking/customer-networks.md). Until then, customers are told to
+  ask you, and the Setup check lists these servers.
 - **Largest file:** `UPLOAD_MAX_MB` in `.env` (default 1024). `0` switches uploads off for
   everyone: no Files tab, and no warning in the setup check.
 - **Activity log:** every uploaded file is recorded with the customer, the server and its

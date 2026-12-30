@@ -7,7 +7,7 @@ Give servers an **end date** — for trial accounts, test servers, courses or sh
 projects. Expiry is **opt-in**: only customers or servers you configure are affected;
 everyone else works exactly as before.
 
-![Expired server and expiry dates in the admin list](/expiry.png)
+![Expired server and expiry dates in the admin list](../../../docs/screenshots/expiry.png)
 
 ## Where you set it
 

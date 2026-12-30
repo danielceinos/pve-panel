@@ -6,7 +6,7 @@ sidebar_position: 5
 Customers can install the latest **Windows updates** on their Windows servers with one
 button — no remote desktop session needed.
 
-![The Updates tab: options, progress, restart required, result](/windows-updates.png)
+![The Updates tab: options, progress, restart required, result](../../../docs/screenshots/windows-updates.png)
 
 ## For customers
 

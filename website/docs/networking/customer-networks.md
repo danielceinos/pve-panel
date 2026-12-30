@@ -10,7 +10,8 @@ customer creates join it. For manually assigned servers, the provider manages
 isolation outside the panel. Leave `TRUST_ASSIGNED_NETWORKS` off until you have
 verified the networks used by those servers, including their snapshots and
 backups. With the setting off, the panel blocks their starts, restarts,
-rollbacks and restores, their console and file uploads. If you disable customer
+rollbacks and restores, their console and file uploads. The
+[Setup check](../administration/setup-check.md) lists the servers this affects. If you disable customer
 networks, self-service server creation is blocked unless you explicitly choose
 `TRUST_EXTERNAL_NETWORKS=true`.
 

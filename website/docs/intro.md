@@ -12,7 +12,7 @@ when you allow it — creating, reinstalling and resizing servers from templates
 Administrators keep control over templates, quotas, ownership, networking, sign-in methods
 and the lifecycle of every server, in a separate admin interface.
 
-![Customer dashboard](/customer-dashboard.png)
+![Customer dashboard](../../docs/screenshots/customer-dashboard.png)
 
 ## How it fits together
 
@@ -40,7 +40,7 @@ Admins ─────▶ :3001 admin interface ─┘   (localhost only by defa
 | [Security](security/security-model.md) | Security model, 2FA, single sign-on |
 | [Administration](administration/servers-and-customers.md) | Customers, email, updates, branding |
 | [Troubleshooting](troubleshooting.md) | Known problems and their fixes |
-| [Reference](reference/configuration.md) | Configuration, API, CLI, project layout |
+| [Reference](reference/cli.md) | Command line, API, project layout; all settings are explained in [example.env](https://github.com/danielceinos/pve-panel/blob/main/example.env) |
 
 :::info AI-assisted
 PVE Panel was built with substantial help from an AI assistant. Read

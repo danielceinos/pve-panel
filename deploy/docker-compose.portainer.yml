@@ -1,17 +1,21 @@
-# PORTAINER version: running the ready-made image from GitHub.
+# PORTAINER version: running a ready-made image from GitHub.
+# This repository publishes no image, and the image of the original project has neither
+# file uploads nor the security fixes of this version. So either build the panel on
+# this machine instead (clone the repository, then "docker compose up -d --build" in its
+# main folder), or let GitHub build your own image: website/docs/installation/prebuilt-image.md
+#
 # Paste this into Portainer (Stacks, Add stack, Web editor) and enter your
 # settings under "Environment variables" (or "Load variables from .env file"
 # with your .env). Portainer saves them to stack.env; the env_file line below
 # passes them into the container. Without it the container gets none of them.
 #
 # Settings:
-#   (optional) PANEL_IMAGE=ghcr.io/sebastianflint/pve-panel:1.2.0   to pin a release;
-#              the default is ghcr.io/sebastianflint/pve-panel:latest
+#   PANEL_IMAGE=ghcr.io/<your GitHub name>/pve-panel:latest   your image (required)
 # plus the usual panel settings (see example.env).
 
 services:
   panel:
-    image: ${PANEL_IMAGE:-ghcr.io/sebastianflint/pve-panel:latest}
+    image: "${PANEL_IMAGE:?enter your own image, as described at the top of this file}"
     pull_policy: always              # get the newest image of that tag on (re)deploy
     init: true
     restart: unless-stopped

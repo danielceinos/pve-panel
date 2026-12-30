@@ -9,6 +9,8 @@ It runs as an unprivileged user, has a health check, and stops cleanly within
 milliseconds on `docker stop`.
 
 ```bash
+git clone https://github.com/danielceinos/pve-panel.git
+cd pve-panel
 cp example.env .env            # fill in PVE_* and JWT_SECRET, etc.
 # Generate JWT_SECRET with: openssl rand -base64 48
 docker compose up -d --build
@@ -46,8 +48,11 @@ docker compose exec panel npm run user:create -- admin@example.com 'a-long-passw
   (see the commented line in `docker-compose.yml`) and set
   `PVE_CA_FILE=/app/certs/pve-root-ca.pem`. The API and the console use the same
   certificate settings. The panel refuses plain HTTP and disabled verification.
-- **Updating:** `docker compose up -d --build` after replacing the files; the
-  database is migrated at start, the volume keeps everything.
+- **Changing settings:** after every change in `.env`, run `docker compose up -d` again.
+  `docker compose restart` keeps the old settings.
+- **Updating:** `git pull`, then `docker compose up -d --build`; the database is
+  migrated at start, the volume keeps everything. If you edited `docker-compose.yml`,
+  `git pull --autostash` keeps your changes.
 - **Networking:** the container needs outbound access to the Proxmox API (8006)
   and, for single sign-on, to your identity provider. The panel host's clock
   (which containers share) must be right for 2FA codes.

@@ -10,7 +10,7 @@ Releases are only published when it passes.
 
 | Layer | What | Where |
 |---|---|---|
-| **Unit** | 2FA codes against the RFC 6238 test vectors, encryption of secrets (incl. tamper detection), single sign-on account rules and MFA detection, version comparison, guest agent handling (stalls, lost results, writing files) | `test/unit/` |
+| **Unit** | 2FA codes against the RFC 6238 test vectors, encryption of secrets (incl. tamper detection), single sign-on account rules and MFA detection, version comparison, guest agent handling (stalls, lost results, writing files), addresses and links in the instructions | `test/unit/` |
 | **API** | The real panel process against a simulated Proxmox: sign-in, separate portals, 2FA setup/replay/recovery codes, ownership (404 for foreign servers), creating Linux and Windows servers, private networks, plan limits incl. pending resizes, reinstall (MAC kept, snapshots erased), resize, delete, email settings, invitations, VPN, Tailscale, deleting customers | `test/api/` |
 | **Passkeys** | Registration and sign-in with a software authenticator (`test/support/soft-authenticator.mjs`); phishing origin, missing user verification, forged signature, replayed counter, reused challenge, re-authentication for adding passkeys | `test/api/passkeys.test.mjs` |
 | **Expiry** | Customer rules and server dates, reminders (once, not too early), stop at expiry, self-extension, final notice, deletion after the grace period, servers you assigned kept, paused deletions, no deletion without an email warning | `test/api/expiry.test.mjs` |

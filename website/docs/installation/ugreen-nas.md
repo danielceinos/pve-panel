@@ -6,10 +6,13 @@ sidebar_position: 4
 UGOS Pro's Docker app runs Compose projects from a folder on the NAS; no terminal
 is needed for the normal setup. (DXP models; the DH2300 has no Docker support.)
 
-**Easiest with GitHub:** if you use the [prebuilt image](prebuilt-image.md), upload only
-`deploy/docker-compose.yml` (as `docker-compose.yml`) and your `.env`
-into `/volume1/docker/pve-panel` and do steps 3 to 5 below;
-nothing is built on the NAS. The steps below describe building on the NAS instead.
+The steps below build the panel on the NAS. First get the project on your PC, with
+`git clone https://github.com/danielceinos/pve-panel.git` or with **Code → Download ZIP**
+on [GitHub](https://github.com/danielceinos/pve-panel).
+
+**Without building on the NAS:** if GitHub builds [your own image](prebuilt-image.md), upload
+only `deploy/docker-compose.yml` (as `docker-compose.yml`) and your `.env` with `PANEL_IMAGE`
+into `/volume1/docker/pve-panel` and do steps 3 to 5 below.
 
 1. **Prepare `.env` on your PC:** copy `example.env` to `.env` and fill in the
    Proxmox settings and a long random `JWT_SECRET` (generate it with

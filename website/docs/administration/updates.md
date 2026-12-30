@@ -9,6 +9,36 @@ update status and how to update. Signed-in customers see the version number in
 the sidebar and on their Account page (nothing else, and not on the sign-in page);
 `SHOW_VERSION_TO_CUSTOMERS=false` hides it from them.
 
+## Updating the panel
+
+Back up the database first: `npm run db:backup`, with Docker
+`docker compose exec panel npm run db:backup`. Then, in the folder of the panel:
+
+| Installation | Update |
+|---|---|
+| Docker Compose | `git pull && docker compose up -d --build` |
+| Without Docker | `git pull && npm ci`, then restart the panel |
+| [Your own image](../installation/prebuilt-image.md) | `docker compose pull && docker compose up -d`, or redeploy the stack or project |
+
+### Coming from the original project
+
+A folder cloned from the original project gets that project's updates, without file uploads.
+To change to this version:
+
+1. Check that every node runs Proxmox VE 9.2.33 or newer.
+2. Before `git pull`, point the folder to this repository, once:
+   `git remote set-url origin https://github.com/danielceinos/pve-panel.git`. If Git complains
+   about changes to `package.json` or `package-lock.json`, undo them with
+   `git restore package.json package-lock.json`.
+3. Update as above. If the panel doesn't start, its log names the setting to change in `.env`.
+4. Verify every assignment under **Servers**; until then, customers don't see their servers.
+   See [Servers and customers](servers-and-customers.md).
+
+Verified servers count as assigned by you, also those that customers created themselves:
+customers can then no longer resize, reinstall or delete them. This can't be undone.
+
+## Publishing versions
+
 The version comes from the **Git tag** and is stamped into the image by the
 workflow, so there's nothing to edit by hand:
 
@@ -31,7 +61,7 @@ workflow, so there's nothing to edit by hand:
   `git tag -a v1.0.0 -m "v1.0.0"` and `git push --follow-tags`. From then on use
   `npm version`.
 - **Update check:** About asks GitHub for the latest release (cached 6 hours,
-  "Check for updates now" forces it). It needs outbound access to
+  "Check for updates now" forces it) of the repository in `package.json`. It needs outbound access to
   `api.github.com`; for a private repository it can't see releases.
   `UPDATE_CHECK=false` turns it off.
 - **Which image to run:** `latest` is the newest release. `1.0` follows only `1.0.x`

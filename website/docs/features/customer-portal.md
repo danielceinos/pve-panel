@@ -10,11 +10,11 @@ What customers see and can do after signing in.
 The overview shows the customer's private network as an interactive map: servers, their
 state, and VPN access. Below it, the server list with live CPU and memory use.
 
-![Customer dashboard](/customer-dashboard.png)
+![Customer dashboard](../../../docs/screenshots/customer-dashboard.png)
 
 ## Server page
 
-![Server details](/server-details.png)
+![Server details](../../../docs/screenshots/server-details.png)
 
 - **Power:** start, shut down, restart, force stop
 - **Overview:** server ID, operating system (Windows / Linux recognised), CPU, memory,
@@ -35,7 +35,7 @@ templates you offer, within the customer's plan (servers, CPU cores, memory, dis
 Linux servers are set up with cloud-init, Windows servers through the QEMU guest agent;
 progress is shown live. See [How server creation works](../reference/server-creation.md).
 
-![Provisioning](/provisioning.png)
+![Provisioning](../../../docs/screenshots/provisioning.png)
 
 ## VPN access
 

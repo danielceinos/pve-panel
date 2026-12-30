@@ -25,7 +25,7 @@ test('Compose models keep proxy trust and host ports separate', { skip: !compose
       '--project-directory', dir, '--env-file', path.join(dir, '.env'),
       ...files.flatMap((f) => ['-f', path.join(dir, f)]),
       ...(profile ? ['--profile', 'https'] : []), 'config', '--format', 'json',
-    ], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: process.env.HOME, ...extra } }));
+    ], { encoding: 'utf8', stdio: 'pipe', env: { PATH: process.env.PATH, HOME: process.env.HOME, ...extra } }));
     const ports = (service) => service.ports.map(({ host_ip, published, target, protocol }) => ({ host_ip, published, target, protocol }));
     const local = (port) => ({ host_ip: '127.0.0.1', published: String(port), target: port, protocol: 'tcp' });
 
@@ -37,10 +37,13 @@ test('Compose models keep proxy trust and host ports separate', { skip: !compose
     assert.equal(base.networks.proxy, undefined);
 
     for (const file of ['deploy/docker-compose.yml', 'deploy/docker-compose.portainer.yml']) {
-      const model = render([file]);
+      // This repository publishes no image: say so, instead of starting another project's
+      assert.throws(() => render([file]), /PANEL_IMAGE is missing a value/);
+      const image = { PANEL_IMAGE: 'ghcr.io/example/pve-panel:latest' };
+      const model = render([file], image);
       assert.deepEqual(ports(model.services.panel), [local(3000), local(3001)]);
       assert.equal(model.services.panel.environment.TRUSTED_PROXIES, '');
-      const lan = render([file], { PANEL_BIND: '192.0.2.5' });
+      const lan = render([file], { ...image, PANEL_BIND: '192.0.2.5' });
       assert.equal(lan.services.panel.ports[0].host_ip, '192.0.2.5');
     }
 

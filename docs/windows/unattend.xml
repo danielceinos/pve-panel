@@ -7,8 +7,9 @@
   computer name through the QEMU guest agent.
 
   Adjust before use (marked with CHANGE):
-    - ProductKey:  your key (see the documentation: https://sebastianflint.github.io/pve-panel). Remove the line if the image already
-                   contains a key; if the key screen still appears, it's needed.
+    - ProductKey:  your key. Remove the line if the image already contains a key;
+                   if the key screen still appears, it's needed. See
+                   https://github.com/danielceinos/pve-panel/blob/main/website/docs/guides/templates.md
     - Locale:      UILanguage must be a language installed in the image.
                    de-DE / keyboard 0407:00000407 for German, en-US / 0409:00000409.
     - TimeZone:    e.g. "W. Europe Standard Time" (tzutil /l lists all).

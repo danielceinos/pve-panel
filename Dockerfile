@@ -7,7 +7,7 @@
 FROM node:22.24.0-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
 
 # Links the image on ghcr.io to its repository (also set by the CI workflow)
-LABEL org.opencontainers.image.source="https://github.com/sebastianflint/pve-panel" \
+LABEL org.opencontainers.image.source="https://github.com/danielceinos/pve-panel" \
       org.opencontainers.image.description="Self-service control panel for Proxmox VE" \
       org.opencontainers.image.licenses="UNLICENSED"
 

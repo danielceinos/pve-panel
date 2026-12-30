@@ -52,6 +52,8 @@ test('disabled networks and assigned servers require explicit provider trust', {
     await stack.offerTemplates();
     const user = await stack.customerWith('external@example.com', { limits: {} });
     const admin = await stack.adminSession();
+    const blocked = async () => (await admin.post('/api/admin/setup-check/run')).json.result.checks.find((c) => c.id === 'srv:blocked');
+    assert.equal(await blocked(), undefined, 'nothing to report before a server is assigned');
     assert.equal((await admin.put('/api/admin/vms/101', { userId: user.userId })).status, 200);
     const created = await user.post('/api/vms', spec);
     assert.equal(created.status, 409, created.text);
@@ -62,7 +64,13 @@ test('disabled networks and assigned servers require explicit provider trust', {
     assert.equal((await admin.put('/api/admin/vms/102', { userId: user.userId })).status, 200);
     for (const r of [await user.post('/api/vms/102/console'), await user.get('/api/vms/102/uploads')]) {
       assert.equal(r.status, 409, r.text);
-      assert.match(r.json.error, /^Network isolation/);
+      assert.match(r.json.error, /^Network isolation.*the setup check shows them how\.$/);
     }
+    // The administrator learns why, and which setting changes it
+    const check = await blocked();
+    assert.equal(check.status, 'error');
+    assert.match(check.title, /^2 assigned servers are blocked$/);
+    assert.match(check.detail, /101 .*external@example\.com; 102 .*upload files/);
+    assert.deepEqual(check.fix.commands, ['TRUST_ASSIGNED_NETWORKS=true']);
   } finally { await stack.stop(); }
 });

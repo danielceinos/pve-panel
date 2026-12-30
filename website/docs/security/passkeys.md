@@ -8,7 +8,7 @@ PIN or a security key** — no email, no password, no code. They follow the WebA
 standard and are **phishing-resistant**: a passkey only works on the address it was created
 for, and the browser enforces that, so a fake sign-in page gets nothing.
 
-![Sign-in page and Passkeys card](/passkeys.png)
+![Sign-in page and Passkeys card](../../../docs/screenshots/passkeys.png)
 
 ## For users
 
