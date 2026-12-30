@@ -9,14 +9,107 @@ fs.mkdirSync(path.dirname(path.resolve(config.dbPath)), { recursive: true });
 export const db = new DatabaseSync(config.dbPath);
 db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
 
-db.exec(`
-  CREATE TABLE IF NOT EXISTS users (
-    id            INTEGER PRIMARY KEY,
+function usersTableSql(name, { ifNotExists = true } = {}) {
+  return `CREATE TABLE ${ifNotExists ? 'IF NOT EXISTS ' : ''}${name} (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
     email         TEXT UNIQUE NOT NULL COLLATE NOCASE,
     password_hash TEXT NOT NULL,
     is_admin      INTEGER NOT NULL DEFAULT 0,
-    created_at    TEXT NOT NULL DEFAULT (datetime('now'))
-  );
+    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    can_create    INTEGER NOT NULL DEFAULT 0,
+    max_servers   INTEGER NOT NULL DEFAULT 0,
+    max_cores     INTEGER NOT NULL DEFAULT 0,
+    max_memory_mb INTEGER NOT NULL DEFAULT 0,
+    max_disk_gb   INTEGER NOT NULL DEFAULT 0,
+    totp_secret   TEXT,
+    totp_pending  TEXT,
+    totp_enabled  INTEGER NOT NULL DEFAULT 0,
+    totp_required INTEGER NOT NULL DEFAULT 0,
+    totp_last_step INTEGER,
+    recovery_codes TEXT,
+    oidc_issuer   TEXT,
+    oidc_subject  TEXT,
+    deleting      INTEGER NOT NULL DEFAULT 0,
+    deletion_error TEXT,
+    password_set  INTEGER NOT NULL DEFAULT 1,
+    invite_token_hash TEXT,
+    invite_expires TEXT,
+    invited_at    TEXT,
+    webauthn_user_id TEXT,
+    expiry_mode   TEXT,
+    expiry_days   INTEGER,
+    expiry_date   TEXT,
+    expiry_self_extend INTEGER NOT NULL DEFAULT 0,
+    max_backups   INTEGER
+  )`;
+}
+
+const quoteIdent = (name) => `"${String(name).replaceAll('"', '""')}"`;
+
+// The highest user id ever referenced anywhere. Deleted accounts can still be
+// named in audit_log, backups and other historic rows, so those ids must never
+// be handed out again.
+function maxKnownUserId() {
+  let max = Number(db.prepare('SELECT COALESCE(MAX(id), 0) AS maxId FROM users').get().maxId);
+  const tables = db.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+  ).all();
+  for (const { name } of tables) {
+    if (name === 'users') continue;
+    const quoted = quoteIdent(name);
+    const hasUserId = db.prepare(`PRAGMA table_info(${quoted})`).all().some((c) => c.name === 'user_id');
+    if (!hasUserId) continue;
+    const value = Number(db.prepare(`SELECT MAX(user_id) AS maxId FROM ${quoted}`).get()?.maxId ?? 0);
+    if (Number.isFinite(value) && value > max) max = value;
+  }
+  return max;
+}
+
+// Older databases used `INTEGER PRIMARY KEY`, which reuses the largest id once
+// that account is deleted. Rebuild the table as AUTOINCREMENT, keeping every
+// row, column, index and trigger, and move the sequence past every historic id.
+function migrateUsersIdentity() {
+  const table = db.prepare(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'"
+  ).get();
+  if (!table || /\bAUTOINCREMENT\b/i.test(table.sql)) return;
+
+  const oldColumns = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
+  const indexes = db.prepare(
+    "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'users' AND sql IS NOT NULL"
+  ).all().map((r) => r.sql);
+  const triggers = db.prepare(
+    "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'users' AND sql IS NOT NULL"
+  ).all().map((r) => r.sql);
+  const highWater = maxKnownUserId();
+
+  db.exec('PRAGMA foreign_keys = OFF;');
+  try {
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      db.exec(`DROP TABLE IF EXISTS users_new; ${usersTableSql('users_new', { ifNotExists: false })};`);
+      const newColumns = new Set(db.prepare('PRAGMA table_info(users_new)').all().map((c) => c.name));
+      const columns = oldColumns.filter((c) => newColumns.has(c)).map(quoteIdent).join(', ');
+      db.exec(`INSERT INTO users_new (${columns}) SELECT ${columns} FROM users;`);
+      db.exec('DROP TABLE users; ALTER TABLE users_new RENAME TO users;');
+      for (const sql of indexes) db.exec(sql);
+      for (const sql of triggers) db.exec(sql);
+      if (highWater > 0) {
+        db.exec("DELETE FROM sqlite_sequence WHERE name IN ('users', 'users_new')");
+        db.prepare("INSERT INTO sqlite_sequence (name, seq) VALUES ('users', ?)").run(highWater);
+      }
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    }
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON;');
+  }
+}
+
+db.exec(`
+  ${usersTableSql('users')};
 
   -- Which customer owns which guest. This table is the source of truth
   -- for every permission check in the panel.
@@ -47,6 +140,8 @@ db.exec(`
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 `);
+
+migrateUsersIdentity();
 
 // ---- Migrations for existing databases -----------------------------------
 function addColumn(table, column, definition) {
