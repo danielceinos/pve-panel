@@ -16,20 +16,30 @@ docker compose up -d --build
 docker compose exec panel npm run user:create -- admin@example.com 'a-long-password' --admin
 ```
 
-- **Ports:** the customer panel on `3000`, the admin interface only on
-  `127.0.0.1:3001` of the Docker host (SSH tunnel as before). The container itself
-  listens on all interfaces; the compose file keeps the admin port local.
-  `HOST`, `ADMIN_HOST` and `DB_PATH` are set by the compose file, whatever `.env` says.
+- **Ports:** the customer panel on `127.0.0.1:3000` and the admin interface on
+  `127.0.0.1:3001` of the Docker host only by default (SSH tunnel as before). The
+  container itself listens on all interfaces; the compose file keeps both ports
+  local. For direct LAN access without a reverse proxy, set `PANEL_BIND` to the
+  NAS/host LAN address (or `0.0.0.0` behind a firewall). `HOST`, `ADMIN_HOST` and
+  `DB_PATH` are set by the compose file, whatever `.env` says.
 - **Data:** the database lives in the `panel-data` volume. Back it up while the
   panel runs with `docker compose exec panel npm run db:backup` (writes a
   consistent copy to `/app/data/backups/`), then copy it out:
   `docker compose cp panel:/app/data/backups ./backups`.
 - **HTTPS with automatic certificates:** set `PANEL_DOMAIN=panel.example.com` in
   `.env` (DNS pointing at this host, ports 80 and 443 reachable) and start with
-  `docker compose --profile https up -d --build`. Caddy gets and renews a Let's
-  Encrypt certificate and forwards to the panel, including the console's
-  WebSockets. Set `COOKIE_SECURE=true` and `PANEL_PUBLIC_URL=https://panel.example.com`,
-  and remove the `3000:3000` line so the panel is only reachable through Caddy.
+  `docker compose -f docker-compose.yml -f docker-compose.caddy.yml --profile https up -d --build`.
+  Caddy gets and renews a Let's Encrypt certificate and forwards to the panel,
+  including the console's WebSockets. Set `COOKIE_SECURE=true` and
+  `PANEL_PUBLIC_URL=https://panel.example.com`. The override removes the
+  host-published customer HTTP port, so only Caddy publishes 80/443. Caddy uses
+  a fixed address on a dedicated Compose network, and `TRUSTED_PROXIES` trusts only
+  that address so real client addresses and the HTTPS scheme reach the panel. If
+  `172.30.0.0/24` clashes with an existing network, override
+  `PANEL_PROXY_SUBNET`, `PANEL_PROXY_CADDY_IP` and `PANEL_PROXY_PANEL_IP` as in
+  `example.env`. The trust setting follows Caddy's address automatically. Do not
+  attach untrusted containers to this network. The override requires Docker
+  Compose 2.24.4 or newer for `!override`.
 - **Proxmox CA:** mount your `pve-root-ca.pem` (see the commented line in
   `docker-compose.yml`) and set `PVE_CA_FILE=/app/certs/pve-root-ca.pem`.
 - **Updating:** `docker compose up -d --build` after replacing the files; the

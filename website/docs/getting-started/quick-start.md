@@ -30,8 +30,12 @@ JWT_SECRET=replace-with-a-long-random-secret
 INITIAL_ADMIN_EMAIL=admin@example.com
 INITIAL_ADMIN_PASSWORD=a-long-password
 
-# only while testing over plain http
+# only while testing over plain http, with PANEL_BIND set for LAN access
 COOKIE_SECURE=false
+
+# customer panel published on loopback only by default; set the host's LAN IP
+# (or 0.0.0.0 behind a firewall) only for direct LAN access
+PANEL_BIND=127.0.0.1
 ```
 
 ## 3. Start
@@ -46,7 +50,7 @@ After about 20 seconds `docker compose ps` shows the container as **healthy**.
 
 | Interface | Address |
 |---|---|
-| Customer portal | `http://<host>:3000` |
+| Customer portal | `http://127.0.0.1:3000` on the Docker host (set `PANEL_BIND` for LAN) |
 | Admin interface | `http://127.0.0.1:3001` on the Docker host — from your PC via `ssh -L 3001:127.0.0.1:3001 you@host` |
 
 Sign in to the admin interface with the initial administrator, then remove

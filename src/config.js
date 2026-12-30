@@ -1,9 +1,39 @@
 import 'dotenv/config';
+import { isIP } from 'node:net';
 
 function required(key) {
   const value = process.env[key];
   if (!value) throw new Error(`Missing required environment variable ${key} (see example.env)`);
   return value;
+}
+
+/**
+ * Comma-separated IP addresses / CIDRs of reverse proxies whose forwarding
+ * headers may be trusted. Empty means trust no forwarding headers.
+ */
+export function parseTrustedProxies(raw, name = 'TRUSTED_PROXIES') {
+  const values = String(raw ?? '').split(',').map((v) => v.trim()).filter(Boolean);
+  const out = [];
+  for (const value of values) {
+    const parts = value.split('/');
+    if (parts.length > 2) throw new Error(`${name}: "${value}" is not an IP address or CIDR`);
+    const [address, prefixText] = parts;
+    const family = isIP(address);
+    if (!family) throw new Error(`${name}: "${value}" is not an IP address or CIDR`);
+    if (prefixText !== undefined) {
+      const max = family === 4 ? 32 : 128;
+      if (!/^\d{1,3}$/.test(prefixText) || Number(prefixText) < 1 || Number(prefixText) > max) {
+        throw new Error(`${name}: "${value}" must use a prefix from /1 to /${max} (not /0, which trusts every address)`);
+      }
+    }
+    if (!out.includes(value)) out.push(value);
+  }
+  return out;
+}
+
+/** Fastify's trustProxy option: an explicit list, or false to trust nobody. */
+export function trustProxySetting(trustedProxies) {
+  return trustedProxies.length ? trustedProxies : false;
 }
 
 export const config = {
@@ -15,10 +45,17 @@ export const config = {
   },
   // Customer panel
   port: Number(process.env.PORT || 3000),
-  host: process.env.HOST || '0.0.0.0',
+  // Customer interface: local-only by default; Docker overrides it to 0.0.0.0
+  // inside the container. Expose a private/LAN interface only behind a trusted
+  // reverse proxy or firewall.
+  host: process.env.HOST || '127.0.0.1',
   // Admin interface: separate server, local-only by default
   adminPort: Number(process.env.ADMIN_PORT || 3001),
   adminHost: process.env.ADMIN_HOST || '127.0.0.1',
+  // Explicit reverse proxy addresses for forwarded client IP and scheme. Empty
+  // means direct clients cannot change either; admin has its own list.
+  trustedProxies: parseTrustedProxies(process.env.TRUSTED_PROXIES, 'TRUSTED_PROXIES'),
+  adminTrustedProxies: parseTrustedProxies(process.env.ADMIN_TRUSTED_PROXIES, 'ADMIN_TRUSTED_PROXIES'),
   jwtSecret: required('JWT_SECRET'),
   cookieSecure: process.env.COOKIE_SECURE !== 'false',
   dbPath: process.env.DB_PATH || './data/panel.db',

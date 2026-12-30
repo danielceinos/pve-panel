@@ -32,5 +32,12 @@ npm start          # production
 npm run dev        # restarts on file changes
 ```
 
+The customer panel listens on `127.0.0.1:3000` by default, and the admin portal
+on `127.0.0.1:3001`. Put a reverse proxy on the same host in front of the
+customer panel and set `TRUSTED_PROXIES=127.0.0.1` so it receives the real client
+address and HTTPS scheme (see [HTTPS and reverse proxy](reverse-proxy.md)). For
+direct LAN access, set `HOST` to the private/LAN address (or `0.0.0.0` behind a
+firewall) and keep the port closed on your router.
+
 For local testing over plain http, set `COOKIE_SECURE=false`, otherwise the browser
 won't store the session cookie.

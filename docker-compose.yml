@@ -1,6 +1,6 @@
 # Start:   docker compose up -d --build
-# With automatic HTTPS (Caddy + Let's Encrypt):
-#          docker compose --profile https up -d --build
+# With automatic HTTPS (Caddy + Let's Encrypt), without a direct panel HTTP port:
+#          docker compose -f docker-compose.yml -f docker-compose.caddy.yml --profile https up -d --build
 # See the documentation: https://sebastianflint.github.io/pve-panel/docs/installation/docker
 
 services:
@@ -15,9 +15,10 @@ services:
       ADMIN_HOST: 0.0.0.0
       DB_PATH: /app/data/panel.db
     ports:
-      # Customer panel. With the "https" profile Caddy publishes it instead; you
-      # can then remove this line so the panel is only reachable through Caddy.
-      - "3000:3000"
+      # Customer panel: loopback only by default. Set PANEL_BIND to the NAS/LAN
+      # address (or 0.0.0.0 behind a firewall or private reverse proxy) for direct
+      # LAN access. The Caddy override removes this port completely.
+      - "${PANEL_BIND:-127.0.0.1}:3000:3000"
       # Admin interface: ONLY on the Docker host itself (use an SSH tunnel).
       - "127.0.0.1:3001:3001"
       # Alternative: reachable in your LAN on the NAS's address (replace the line
@@ -30,25 +31,5 @@ services:
       # Proxmox CA certificate, if you use PVE_CA_FILE=/app/certs/pve-root-ca.pem
       # - ./pve-root-ca.pem:/app/certs/pve-root-ca.pem:ro
 
-  caddy:
-    image: caddy:2
-    profiles: ["https"]
-    restart: unless-stopped
-    depends_on:
-      panel:
-        condition: service_healthy
-    ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
-    environment:
-      PANEL_DOMAIN: ${PANEL_DOMAIN:?set PANEL_DOMAIN in .env, e.g. panel.example.com}
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy-data:/data             # certificates
-      - caddy-config:/config
-
 volumes:
   panel-data:
-  caddy-data:
-  caddy-config:
