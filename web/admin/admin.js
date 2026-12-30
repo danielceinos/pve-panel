@@ -221,6 +221,9 @@ export function createAdmin({ root, api, toast, fail, confirmAction, promptText,
   /** Power and delete buttons, only for servers assigned to a customer. */
   function serverActions(v) {
     if (!v.userId || v.status === 'missing') return '';
+    if (!v.identityVerified && v.state !== 'creating' && v.state !== 'deleting') {
+      return '<button class="btn" data-server-action="verify">Verify assignment</button>';
+    }
     const idle = v.state === 'ready' || v.state === 'failed';
     const on = v.status === 'running';
     const b = (action, ic, label, enabled, cls = '') =>
@@ -262,6 +265,15 @@ export function createAdmin({ root, api, toast, fail, confirmAction, promptText,
   };
 
   async function serverAction(vm, action) {
+    if (action === 'verify') {
+      if (!(await confirmAction(`Have you checked in Proxmox that server ${vm.vmid} belongs to ${vm.owner}? This grants them access to the current guest.`, 'Verify assignment'))) return;
+      try {
+        await api(`/api/admin/vms/${vm.vmid}`, { method: 'PUT', body: { userId: vm.userId, label: vm.label || '' } });
+        toast(`Assignment for server ${vm.vmid} verified`);
+        await load({ quiet: true });
+      } catch (err) { fail(err); }
+      return;
+    }
     if (action === 'expiry') { editServerExpiry(vm); return; }
     if (action === 'delete') {
       const answer = await promptText(`Type ${vm.vmid} to delete “${vm.name}” of ${vm.owner}`, {
@@ -321,6 +333,7 @@ export function createAdmin({ root, api, toast, fail, confirmAction, promptText,
           ${v.state === 'creating' ? '<span class="tag">being created</span>' : ''}
           ${v.state === 'deleting' ? '<span class="tag">being deleted</span>' : ''}
           ${v.state === 'failed' ? '<span class="tag warn">setup failed</span>' : ''}
+          ${v.userId && v.status !== 'missing' && !v.identityVerified && v.state !== 'creating' && v.state !== 'deleting' ? '<span class="tag warn">assignment needs verification</span>' : ''}
           ${v.createdByCustomer ? '<span class="tag">created by customer</span>' : ''}
           ${expiryTag(v)}
         </td>
@@ -347,6 +360,12 @@ export function createAdmin({ root, api, toast, fail, confirmAction, promptText,
     const userId = select.value ? Number(select.value) : null;
     const label = input.value.trim();
 
+    if (userId && !vm.identityVerified && vm.userId === userId && vm.state !== 'creating' && vm.state !== 'deleting'
+        && !(await confirmAction(`Have you checked in Proxmox that server ${vmid} belongs to ${vm.owner}? Saving grants them access to the current guest.`, 'Verify assignment'))) {
+      renderServerRows();
+      return;
+    }
+
     select.disabled = input.disabled = true;
     try {
       if (!userId) {
@@ -360,7 +379,7 @@ export function createAdmin({ root, api, toast, fail, confirmAction, promptText,
           body: label ? { userId, label } : { userId },
         });
         const ownerChanged = vm.userId !== userId;
-        Object.assign(vm, { userId, owner: res.owner, label: res.label });
+        Object.assign(vm, { userId, owner: res.owner, label: res.label, identityVerified: true });
         toast(ownerChanged ? `Server ${vmid} assigned to ${res.owner}` : 'Name saved');
       }
     } catch (err) {

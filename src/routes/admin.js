@@ -1,6 +1,6 @@
 import bcrypt from 'bcryptjs';
 import { db, audit } from '../db.js';
-import { pve, clusterGuests, locateGuest, locateTemplate, invalidateGuestCache, guestPath } from '../pve.js';
+import { pve, clusterGuests, locateTemplate, invalidateGuestCache, guestPath, guestForBinding, guestIdentityMatches, verifyGuestIdentity } from '../pve.js';
 import { startCustomerDeletion, deletionPlan, destroyServer, isProtected } from '../cleanup.js';
 import { tailscaleOverview } from '../tailscale.js';
 import { SCHEMES, currentScheme, setScheme } from '../appearance.js';
@@ -294,6 +294,7 @@ export default async function adminRoutes(app) {
           vmid: Number(g.vmid), name: g.name ?? '', node: g.node, type: g.type, status: g.status,
           userId: o?.user_id ?? null, owner: o?.email ?? null, label: o?.label ?? null,
           state: o?.state ?? null, createdByCustomer: !!o?.created_by_customer,
+          identityVerified: !!o && guestIdentityMatches(o, g),
           expiry: o ? expiryInfo(o, expSettings) : null, expiryManual: !!o?.expiry_manual,
         };
       });
@@ -321,15 +322,27 @@ export default async function adminRoutes(app) {
     const vmid = Number(req.params.vmid);
     const user = db.prepare('SELECT id, email FROM users WHERE id = ?').get(req.body.userId);
     if (!user) return badRequest(reply, 'That customer no longer exists');
-    const guest = await locateGuest(vmid);
+    const guest = await guestForBinding(vmid);
     const label = req.body.label?.trim() || null;
-    const previous = db.prepare('SELECT user_id FROM vms WHERE vmid = ?').get(vmid);
+    const previous = db.prepare('SELECT * FROM vms WHERE vmid = ?').get(vmid);
+    const sameGuest = guestIdentityMatches(previous, guest);
+    if (!sameGuest) db.prepare('DELETE FROM backups WHERE vmid = ?').run(vmid);
     db.prepare(`
-      INSERT INTO vms (vmid, user_id, type, label) VALUES (?, ?, ?, ?)
-      ON CONFLICT(vmid) DO UPDATE SET user_id = excluded.user_id, type = excluded.type, label = excluded.label
-    `).run(vmid, user.id, guest.type, label);
+      INSERT INTO vms (vmid, user_id, type, label, guest_uid, guest_rtime) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(vmid) DO UPDATE SET user_id = excluded.user_id, type = excluded.type, label = excluded.label,
+        guest_uid = excluded.guest_uid, guest_rtime = excluded.guest_rtime
+    `).run(vmid, user.id, guest.type, label, guest.uid, guest.rtime);
+    if (previous && (!sameGuest || previous.user_id !== user.id)) {
+      db.prepare('DELETE FROM tasks WHERE vmid = ?').run(vmid);
+      db.prepare('DELETE FROM tailscale WHERE vmid = ?').run(vmid);
+      db.prepare('DELETE FROM winupdates WHERE vmid = ?').run(vmid);
+      db.prepare('DELETE FROM backup_schedules WHERE vmid = ?').run(vmid);
+      if (!sameGuest) db.prepare(`UPDATE vms SET state = 'ready', error = NULL, progress = NULL,
+        created_by_customer = 0, spec = NULL, ostype = NULL WHERE vmid = ?`).run(vmid);
+      db.prepare("UPDATE vms SET assigned_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE vmid = ?").run(vmid);
+    }
     invalidateGuestCache();
-    const renamedOnly = previous?.user_id === user.id;
+    const renamedOnly = previous?.user_id === user.id && sameGuest;
     if (!renamedOnly) {
       db.prepare(`UPDATE vms SET expires_at = NULL, expiry_set_at = NULL, expiry_manual = 0, expired_at = NULL,
                   expiry_notified = NULL, self_extended = 0 WHERE vmid = ?`).run(vmid);
@@ -453,7 +466,7 @@ export default async function adminRoutes(app) {
       err.statusCode = 404;
       throw err;
     }
-    const guest = await locateGuest(vmid);
+    const guest = await verifyGuestIdentity(row);
     if (isProtected(vmid, guest)) {
       const err = new Error('This server is protected');
       err.statusCode = 403;
@@ -482,9 +495,9 @@ export default async function adminRoutes(app) {
       return reply.code(409).send({ error: 'Wait until the current operation has finished' });
     }
     const actor = { account: { id: req.account.id }, ip: req.ip };
-    destroyServer(actor, guest.vmid).catch((err) => {
-      db.prepare("UPDATE vms SET state = 'failed', error = ? WHERE vmid = ?")
-        .run(`Deleting failed: ${err.message}`.slice(0, 500), guest.vmid);
+    destroyServer(actor, guest.vmid, row).catch((err) => {
+      db.prepare("UPDATE vms SET state = 'failed', error = ? WHERE vmid = ? AND user_id = ? AND guest_uid IS ? AND guest_rtime IS ? AND assignment_token IS ?")
+        .run(`Deleting failed: ${err.message}`.slice(0, 500), guest.vmid, row.user_id, row.guest_uid, row.guest_rtime, row.assignment_token);
     });
     return reply.code(202).send({ started: true });
   });

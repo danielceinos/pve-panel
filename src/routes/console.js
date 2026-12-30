@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import WebSocket from 'ws';
 import { db, audit } from '../db.js';
 import { config } from '../config.js';
-import { pve, locateGuest, guestPath, authHeader, tlsOptions } from '../pve.js';
+import { pve, verifyGuestIdentity, guestPath, authHeader, tlsOptions } from '../pve.js';
 
 const ownedByUser = db.prepare('SELECT * FROM vms WHERE vmid = ? AND user_id = ?');
 
@@ -26,7 +26,7 @@ export default async function consoleRoutes(app) {
     const row = Number.isInteger(vmid) ? ownedByUser.get(vmid, req.account.id) : null;
     if (!row) return reply.code(404).send({ error: 'Server not found' });
     if (row.state !== 'ready') return reply.code(409).send({ error: 'This server is not ready yet' });
-    const guest = await locateGuest(vmid);
+    const guest = await verifyGuestIdentity(row);
     if (guest.status !== 'running') {
       return reply.code(409).send({ error: 'Start the server to open its console' });
     }
@@ -35,6 +35,7 @@ export default async function consoleRoutes(app) {
     const id = crypto.randomBytes(24).toString('base64url');
     sessions.set(id, {
       userId: req.account.id,
+      row,
       guest,
       port: vnc.port,
       ticket: vnc.ticket,
@@ -50,7 +51,7 @@ export default async function consoleRoutes(app) {
   app.get('/api/console/:session', {
     websocket: true,
     preHandler: app.authenticate,
-  }, (client, req) => {
+  }, async (client, req) => {
     const s = sessions.get(req.params.session);
     sessions.delete(req.params.session);
 
@@ -59,7 +60,10 @@ export default async function consoleRoutes(app) {
       return;
     }
 
-    const upstreamUrl = new URL(`${config.pve.url}${'/api2/json'}${guestPath(s.guest)}/vncwebsocket`);
+    let guest;
+    try { guest = await verifyGuestIdentity(s.row); } catch { client.close(4001, 'Console session expired'); return; }
+    if (guest.node !== s.guest.node) { client.close(4001, 'Console session expired'); return; }
+    const upstreamUrl = new URL(`${config.pve.url}${'/api2/json'}${guestPath(guest)}/vncwebsocket`);
     upstreamUrl.protocol = upstreamUrl.protocol === 'http:' ? 'ws:' : 'wss:';
     upstreamUrl.searchParams.set('port', String(s.port));
     upstreamUrl.searchParams.set('vncticket', s.ticket);

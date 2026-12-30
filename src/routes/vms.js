@@ -2,7 +2,7 @@ import { Readable } from 'node:stream';
 import { db, audit } from '../db.js';
 import { config } from '../config.js';
 import {
-  pve, clusterGuests, locateGuest, guestPath, invalidateGuestCache, bootDiskKey, diskSizeGb,
+  pve, clusterGuests, guestPath, invalidateGuestCache, bootDiskKey, diskSizeGb, guestIdentityMatches, verifyGuestIdentity,
 } from '../pve.js';
 import {
   limitsOf, usageOf, offeredTemplates, createServer, deleteServer, reinstallServer, resizeServer,
@@ -58,7 +58,7 @@ async function ownedGuest(req) {
     err.statusCode = 409;
     throw err;
   }
-  const guest = await locateGuest(vmid);
+  const guest = await verifyGuestIdentity(row);
   return { row, guest, path: guestPath(guest) };
 }
 
@@ -147,16 +147,19 @@ export default async function vmRoutes(app) {
 
   // All servers of the signed-in customer
   app.get('/api/vms', async (req) => {
-    const rows = listForUser.all(req.account.id);
-    const guests = await clusterGuests();
+    let rows = listForUser.all(req.account.id);
+    const guests = await clusterGuests(true);
+    const current = new Map(listForUser.all(req.account.id).map((row) => [row.vmid, row]));
+    rows = rows.filter((row) => row.assignment_token && current.get(row.vmid)?.assignment_token === row.assignment_token);
     // First time a server shows up: read its OS type once (e.g. assigned Windows VMs).
-    const unknown = rows.filter((r) => !r.ostype && r.state === 'ready' && guests.has(r.vmid));
+    const unknown = rows.filter((r) => !r.ostype && r.state === 'ready' && guestIdentityMatches(r, guests.get(r.vmid)));
     await Promise.allSettled(unknown.map(async (r) => {
       const cfg = await pve.get(`${guestPath(guests.get(r.vmid))}/config`);
       r.ostype = cfg.ostype ?? (r.type === 'lxc' ? 'l26' : 'other');
       saveOstype.run(r.ostype, r.vmid);
     }));
-    return rows.map((row) => summarize(row, guests.get(row.vmid)));
+    return rows.filter((row) => row.state !== 'ready' || guestIdentityMatches(row, guests.get(row.vmid)))
+      .map((row) => summarize(row, guestIdentityMatches(row, guests.get(row.vmid)) ? guests.get(row.vmid) : null));
   });
 
   // ---- Self-service creation ---------------------------------------------
@@ -234,6 +237,7 @@ export default async function vmRoutes(app) {
     const vmid = Number(req.params.vmid);
     const row = Number.isInteger(vmid) ? ownedByUser.get(vmid, req.account.id) : null;
     if (!row) throw notFound();
+    await verifyGuestIdentity(row);
     if (badSshKeys(req.body.sshKeys)) return reply.code(400).send({ error: SSH_KEY_ERROR });
     await reinstallServer(req, row, { ...req.body });
     return reply.code(202).send({ started: true });
@@ -244,6 +248,7 @@ export default async function vmRoutes(app) {
     const vmid = Number(req.params.vmid);
     const row = Number.isInteger(vmid) ? ownedByUser.get(vmid, req.account.id) : null;
     if (!row) throw notFound();
+    await verifyGuestIdentity(row);
     await refreshForServer(row);            // fresh progress while someone watches
     return updateInfo(row);
   });
@@ -265,6 +270,7 @@ export default async function vmRoutes(app) {
     const vmid = Number(req.params.vmid);
     const row = Number.isInteger(vmid) ? ownedByUser.get(vmid, req.account.id) : null;
     if (!row) throw notFound();
+    await verifyGuestIdentity(row);
     return reply.code(202).send(await startUpdates(req, row, req.body));
   });
 
@@ -273,6 +279,7 @@ export default async function vmRoutes(app) {
     const vmid = Number(req.params.vmid);
     const row = Number.isInteger(vmid) ? ownedByUser.get(vmid, req.account.id) : null;
     if (!row) throw notFound();
+    await verifyGuestIdentity(row);
     return customerExtend(req, row);
   });
 
@@ -295,6 +302,7 @@ export default async function vmRoutes(app) {
     const vmid = Number(req.params.vmid);
     const row = Number.isInteger(vmid) ? ownedByUser.get(vmid, req.account.id) : null;
     if (!row) throw notFound();
+    await verifyGuestIdentity(row);
     return resizeServer(req, row, req.body);
   });
 
@@ -304,6 +312,7 @@ export default async function vmRoutes(app) {
     const vmid = Number(req.params.vmid);
     const row = Number.isInteger(vmid) ? ownedByUser.get(vmid, req.account.id) : null;
     if (!row) throw notFound();
+    await verifyGuestIdentity(row);
     if (!row.created_by_customer) {
       return reply.code(403).send({ error: 'This server was set up for you by your provider. Contact support to cancel it.' });
     }

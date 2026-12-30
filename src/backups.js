@@ -13,7 +13,7 @@
 
 import { db, audit } from './db.js';
 import { config } from './config.js';
-import { pve, clusterGuests, guestPath, waitTask, invalidateGuestCache, PveError } from './pve.js';
+import { pve, clusterGuests, guestPath, waitTask, invalidateGuestCache, PveError, verifyGuestIdentity } from './pve.js';
 import { networkOf, ensureIsolation } from './network.js';
 import { limitsOf, usageOf, diskTotalGb } from './provision.js';
 import { activeRun as activeWindowsUpdate } from './winupdate.js';
@@ -114,15 +114,19 @@ export async function visibleBackups(row, guest) {
   const s = backupSettings();
   if (!s.storage) return [];
   const items = await pve.get(contentPath(guest.node, s.storage), { content: 'backup', vmid: row.vmid });
-  const since = Math.floor(Date.parse(row.assigned_at ?? new Date().toISOString()) / 1000);
+  // Backup times have one-second precision. Never expose a backup from the
+  // registration or assignment second, which could predate either event.
+  const since = Math.max(Date.parse(row.assigned_at ?? new Date().toISOString()), row.guest_rtime) / 1000;
   // only records on the storage in use: switching storages forgets nothing
   const own = new Map(madeByPanel.all(row.vmid, row.user_id, s.storage).map((b) => [b.volid, b]));
+  const otherPanel = new Set(db.prepare('SELECT volid FROM backups WHERE vmid = ? AND user_id != ? AND storage = ?')
+    .all(row.vmid, row.user_id, s.storage).map((b) => b.volid));
   const present = new Set(items.map((i) => i.volid));
   for (const volid of own.keys()) {
     if (!present.has(volid)) db.prepare('DELETE FROM backups WHERE volid = ?').run(volid);
   }
   return items
-    .filter((i) => Number(i.vmid) === row.vmid && (own.has(i.volid) || Number(i.ctime) >= since))
+    .filter((i) => Number(i.vmid) === row.vmid && (own.has(i.volid) || (!otherPanel.has(i.volid) && Number(i.ctime) > since)))
     .map((i) => {
       const mine = own.get(i.volid);
       return {
@@ -203,9 +207,9 @@ function busyCheck(vmid) {
 function insertJob(row, action, kind, options = null) {
   busyCheck(row.vmid); // again, right before queuing: no await between this check and the insert
   const r = db.prepare(`
-    INSERT INTO backup_jobs (vmid, user_id, action, kind, options, state, step)
-    VALUES (?, ?, ?, ?, ?, 'queued', 'Waiting for other backups to finish')
-  `).run(row.vmid, row.user_id, action, kind, options ? JSON.stringify(options) : null);
+    INSERT INTO backup_jobs (vmid, user_id, action, kind, options, guest_uid, guest_rtime, assignment_token, state, step)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'Waiting for other backups to finish')
+  `).run(row.vmid, row.user_id, action, kind, options ? JSON.stringify(options) : null, row.guest_uid, row.guest_rtime, row.assignment_token);
   const id = Number(r.lastInsertRowid);
   enqueue(id);
   return presentJob(db.prepare('SELECT * FROM backup_jobs WHERE id = ?').get(id));
@@ -373,10 +377,13 @@ const setJob = (id, fields) => {
   db.prepare(`UPDATE backup_jobs SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`).run(...keys.map((k) => fields[k]), id);
 };
 
-async function locate(vmid) {
-  const guest = (await clusterGuests(true)).get(vmid);
-  if (!guest) throw new Error('The server no longer exists in Proxmox');
-  return guest;
+async function locateJobGuest(job) {
+  const row = db.prepare('SELECT * FROM vms WHERE vmid = ? AND user_id = ?').get(job.vmid, job.user_id);
+  if (!row || !job.guest_uid || !job.assignment_token || row.assignment_token !== job.assignment_token
+      || row.guest_uid !== job.guest_uid || row.guest_rtime !== job.guest_rtime) {
+    throw new Error('The server assignment changed');
+  }
+  return verifyGuestIdentity(row);
 }
 
 /** Runs vzdump and records the new backup; returns its volume ID. */
@@ -393,11 +400,13 @@ async function backupNow(job, guest, kind, resumeUpid = null) {
     setJob(job.id, { upid });
   }
   await waitTask(guest.node, upid, TASK_TIMEOUT);
+  await locateJobGuest(job);
   const known = new Set(db.prepare('SELECT volid FROM backups').all().map((b) => b.volid));
   const items = await pve.get(contentPath(guest.node, s.storage), { content: 'backup', vmid: guest.vmid });
   const fresh = items.filter((i) => Number(i.vmid) === guest.vmid && Number(i.ctime) >= startedSec && !known.has(i.volid))
     .sort((a, b) => Number(b.ctime) - Number(a.ctime))[0];
   if (!fresh) throw new Error('The backup finished, but it can\'t be found on the backup storage');
+  await locateJobGuest(job);
   db.prepare('INSERT OR IGNORE INTO backups (volid, vmid, user_id, storage, kind) VALUES (?, ?, ?, ?, ?)')
     .run(fresh.volid, guest.vmid, job.user_id, s.storage, kind);
   return fresh.volid;
@@ -411,6 +420,7 @@ async function rotate(job, guest) {
   const auto = db.prepare("SELECT volid FROM backups WHERE vmid = ? AND user_id = ? AND storage = ? AND kind = 'scheduled' ORDER BY created_at DESC, volid DESC")
     .all(job.vmid, job.user_id, s.storage);
   for (const old of auto.slice(sch.keep)) {
+    await locateJobGuest(job);
     try { await removeVolume(guest.node, s.storage, old.volid); } catch (err) { logger?.warn(`Rotating ${old.volid}: ${err.message}`); }
   }
 }
@@ -420,12 +430,15 @@ async function runJob(id, { resume = false } = {}) {
   if (!job || !['queued', 'running'].includes(job.state)) return;
   const actor = { account: { id: job.user_id }, ip: 'backup' };
   try {
-    const guest = await locate(job.vmid);
+    const guest = await locateJobGuest(job);
     if (job.action === 'backup') {
       const volid = await backupNow(job, guest, job.kind, resume ? job.upid : null);
       if (job.kind === 'scheduled') {
+        await locateJobGuest(job);
         await rotate(job, guest);
-        db.prepare('UPDATE backup_schedules SET last_error = NULL WHERE vmid = ?').run(job.vmid);
+        db.prepare(`UPDATE backup_schedules SET last_error = NULL WHERE vmid = ? AND user_id = ?
+          AND EXISTS (SELECT 1 FROM vms WHERE vms.vmid = backup_schedules.vmid AND vms.assignment_token = ?)`)
+          .run(job.vmid, job.user_id, job.assignment_token);
       }
       setJob(id, { state: 'done', step: null, volid, finished_at: new Date().toISOString() });
       audit(actor, job.vmid, 'backup_created', { backup: volid, kind: job.kind });
@@ -440,11 +453,13 @@ async function runJob(id, { resume = false } = {}) {
         await backupNow(job, guest, 'before-restore');
         job = db.prepare('SELECT * FROM backup_jobs WHERE id = ?').get(id);
       }
+      await locateJobGuest(job);
       const live = await pve.get(`${path}/status/current`);
       if (live.status !== 'stopped') {
         setJob(id, { state: 'running', step: 'Stopping the server' });
         await waitTask(guest.node, await pve.post(`${path}/status/stop`), 600_000);
       }
+      await locateJobGuest(job);
       setJob(id, { state: 'running', step: 'Restoring', node: guest.node });
       // force=1 replaces the existing server (disks included); its pool membership,
       // permissions and VM ID stay. unique is off, so the MAC address stays too.
@@ -463,6 +478,7 @@ async function runJob(id, { resume = false } = {}) {
     }
     await waitTask(guest.node, job.upid, TASK_TIMEOUT);
     invalidateGuestCache();
+    await locateJobGuest(job);
 
     // The backup may be older than today's isolation rules: put them back
     const net = config.network.enabled ? networkOf(job.user_id) : null;
@@ -475,6 +491,7 @@ async function runJob(id, { resume = false } = {}) {
       }
     }
     if (opt.start) {
+      await locateJobGuest(job);
       setJob(id, { step: 'Starting the server' });
       await waitTask(guest.node, await pve.post(`${path}/status/start`), 600_000);
     }
@@ -483,7 +500,9 @@ async function runJob(id, { resume = false } = {}) {
   } catch (err) {
     const message = String(err.message || err).slice(0, 500);
     setJob(id, { state: 'failed', step: null, error: message, finished_at: new Date().toISOString() });
-    if (job.kind === 'scheduled') db.prepare('UPDATE backup_schedules SET last_error = ? WHERE vmid = ?').run(message, job.vmid);
+    if (job.kind === 'scheduled') db.prepare(`UPDATE backup_schedules SET last_error = ? WHERE vmid = ? AND user_id = ?
+      AND EXISTS (SELECT 1 FROM vms WHERE vms.vmid = backup_schedules.vmid AND vms.assignment_token = ?)`)
+      .run(message, job.vmid, job.user_id, job.assignment_token);
     audit(actor, job.vmid, job.action === 'restore' ? 'backup_restore_failed' : 'backup_failed', { error: message });
   }
 }

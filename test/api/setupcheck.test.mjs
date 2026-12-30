@@ -36,7 +36,7 @@ test('a fresh setup: connection, rights and security basics', async () => {
 
   const r = await run();
   assert.equal(find(r, 'pve:reach').status, 'ok');
-  assert.match(find(r, 'pve:reach').title, /Proxmox VE 9\.0\.6/);
+  assert.match(find(r, 'pve:reach').title, /Proxmox VE 9\.2\.33/);
   assert.equal(find(r, 'pve:clock').status, 'ok');
   assert.equal(find(r, 'perm:/pool/customers').status, 'ok');
   assert.equal(find(r, 'perm:/sdn').status, 'ok');
@@ -73,6 +73,7 @@ test('templates: missing cloud-init drive and guest agent, low storage', async (
   assert.ok(bad.fix.commands.some((c) => /qm set 9001 --ide2 VMStorage:cloudinit/.test(c)));
   // rights for creating servers are checked once templates are offered
   assert.equal(find(r, 'perm:/vms/9000').status, 'ok');
+  assert.equal(find(r, 'perm:/vms').status, 'ok');
   assert.equal(find(r, 'perm:/storage/VMStorage').status, 'ok');
 
   stack.mock.storageStatus.VMStorage.avail = 4 * 2 ** 30;

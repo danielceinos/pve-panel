@@ -1,8 +1,9 @@
+import crypto from 'node:crypto';
 import { db, audit } from './db.js';
 import { config } from './config.js';
 import {
   pve, clusterGuests, locateTemplate, waitTask, bootDiskKey, diskSizeGb, serial,
-  invalidateGuestCache, guestPath,
+  invalidateGuestCache, guestPath, guestForBinding, guestIdentityMatches, verifyGuestIdentity, sleep,
 } from './pve.js';
 import { ensureNetwork, isolateGuest, nicModel } from './network.js';
 import { setupWindows, windowsPasswordProblem } from './windows.js';
@@ -45,8 +46,8 @@ export function diskTotalGb(cfg) {
  * was requested.
  */
 export async function usageOf(userId) {
-  const rows = db.prepare('SELECT vmid, state, spec FROM vms WHERE user_id = ?').all(userId);
-  const guests = await clusterGuests();
+  const rows = db.prepare('SELECT * FROM vms WHERE user_id = ?').all(userId);
+  const guests = await clusterGuests(true);
   const usage = { servers: 0, cores: 0, memoryMb: 0, diskGb: 0 };
   await Promise.all(rows.map(async (row) => {
     usage.servers += 1;
@@ -58,7 +59,12 @@ export async function usageOf(userId) {
       usage.diskGb += spec.diskGb;
       return;
     }
-    if (!guest) return;
+    if (!guestIdentityMatches(row, guest)) {
+      usage.cores += spec?.cores ?? 0;
+      usage.memoryMb += spec?.memoryMb ?? 0;
+      usage.diskGb += spec?.diskGb ?? 0;
+      return;
+    }
     try {
       const cfg = await pve.get(`${guestPath(guest)}/config`); // pending values included
       usage.cores += (Number(cfg.cores) || 1) * (Number(cfg.sockets) || 1);
@@ -183,6 +189,7 @@ export async function createServer(req, spec) {
     const net = config.network.enabled ? await ensureNetwork(account.id) : null;
 
     // Reserve ID + start clone, serialised against other creations
+    const marker = `PVE Panel creation ${crypto.randomUUID()}`;
     const { vmid, upid } = await serial(async () => {
       // Proxmox's next free ID, skipping IDs the panel still has records for
       // (e.g. a VM that was deleted directly in Proxmox but is still assigned here).
@@ -199,13 +206,14 @@ export async function createServer(req, spec) {
         }
       }
       const task = isContainer
-        ? await pve.post(`/nodes/${encodeURIComponent(ctRow.node)}/lxc`, containerParams({ vmid: id, row: ctRow, spec, net, pool: config.pve.pool }))
+        ? await pve.post(`/nodes/${encodeURIComponent(ctRow.node)}/lxc`, { ...containerParams({ vmid: id, row: ctRow, spec, net, pool: config.pve.pool }), description: marker })
         : await pve.post(`/nodes/${encodeURIComponent(tpl.node)}/qemu/${tpl.vmid}/clone`, {
           newid: id,
           name: spec.hostname,
           full: 1,
           storage: tplRow.storage || undefined,
           pool: config.pve.pool,
+          description: marker,
         });
       return { vmid: id, upid: task };
     });
@@ -223,8 +231,8 @@ export async function createServer(req, spec) {
     background = true;
     const actor = { account: { id: account.id }, ip: req.ip };
     (isContainer
-      ? finishContainer(actor, ctRow.node, vmid, upid, net)
-      : finishCreate(actor, tpl.node, vmid, upid, spec, tplRow, net))
+      ? finishContainer(actor, ctRow.node, vmid, upid, net, { marker })
+      : finishCreate(actor, tpl.node, vmid, upid, spec, tplRow, net, { marker }))
       .finally(() => creatingFor.delete(account.id));
 
     return vmid;
@@ -235,14 +243,45 @@ export async function createServer(req, spec) {
 
 const setProgress = db.prepare('UPDATE vms SET progress = ? WHERE vmid = ?');
 
+async function bindNewGuest(vmid, type, node, upid, marker, assignment) {
+  if (typeof upid !== 'string' || !upid.startsWith('UPID:')) throw new Error('Cannot verify the creation task');
+  const taskPath = `/nodes/${encodeURIComponent(node)}/tasks/${encodeURIComponent(upid)}/status`;
+  for (;;) {
+    if ((await pve.get(taskPath)).status !== 'running') throw new Error('Could not verify the guest before creation finished');
+    const guest = (await clusterGuests(true)).get(vmid);
+    if (guest?.type === type && guest.lock === (type === 'qemu' ? 'clone' : 'create')
+        && guestIdentityMatches({ vmid, type, guest_uid: guest.uid, guest_rtime: guest.rtime }, guest)
+        && (await pve.get(taskPath)).status === 'running') {
+      await waitTask(node, upid);
+      const fresh = await guestForBinding(vmid);
+      if (fresh.uid !== guest.uid || fresh.rtime !== guest.rtime || fresh.type !== type) {
+        throw new Error('The guest changed during creation');
+      }
+      const cfg = await pve.get(`${guestPath(fresh)}/config`);
+      if (cfg.description !== marker) throw new Error('The created guest could not be verified');
+      const result = db.prepare(`UPDATE vms SET guest_uid = ?, guest_rtime = ?
+        WHERE vmid = ? AND type = ? AND state = 'creating' AND guest_uid IS NULL AND guest_rtime IS NULL AND assignment_token = ?`)
+        .run(guest.uid, guest.rtime, vmid, type, assignment);
+      if (!result.changes) throw new Error('The server assignment changed during setup');
+      return db.prepare('SELECT * FROM vms WHERE vmid = ?').get(vmid);
+    }
+    await sleep(200);
+  }
+}
+
 async function finishCreate(actor, node, vmid, cloneUpid, spec, tplRow, net, {
-  mac = null, done = 'server_created', failed = 'server_create_failed',
+  mac = null, marker, done = 'server_created', failed = 'server_create_failed',
 } = {}) {
   const path = `/nodes/${encodeURIComponent(node)}/qemu/${vmid}`;
   const progress = (text) => setProgress.run(text, vmid);
   const windows = spec.setup === 'windows';
+  let assignment = db.prepare('SELECT assignment_token FROM vms WHERE vmid = ?').get(vmid)?.assignment_token;
   try {
+    const identityRow = await bindNewGuest(vmid, 'qemu', node, cloneUpid, marker, assignment);
+    assignment = identityRow.assignment_token;
     await waitTask(node, cloneUpid);
+    await verifyGuestIdentity(identityRow);
+    await pve.put(`${path}/config`, { delete: 'description' });
 
     progress('Configuring');
     const cfg = await pve.get(`${path}/config`);
@@ -262,6 +301,7 @@ async function finishCreate(actor, node, vmid, cloneUpid, spec, tplRow, net, {
       if (spec.sshKeys) params.sshkeys = encodeURIComponent(`${spec.sshKeys.trim()}\n`);
     }
     await pve.put(`${path}/config`, params);
+    await verifyGuestIdentity(identityRow);
     if (net) await isolateGuest(path, net);
 
     const disk = bootDiskKey(cfg);
@@ -272,6 +312,7 @@ async function finishCreate(actor, node, vmid, cloneUpid, spec, tplRow, net, {
     }
 
     progress('Starting');
+    await verifyGuestIdentity(identityRow);
     await waitTask(node, await pve.post(`${path}/status/start`));
 
     if (windows) {
@@ -282,14 +323,17 @@ async function finishCreate(actor, node, vmid, cloneUpid, spec, tplRow, net, {
         password: spec.password,
         net,
         progress,
+        verify: () => verifyGuestIdentity(identityRow),
       });
     }
 
-    db.prepare("UPDATE vms SET state = 'ready', error = NULL, progress = NULL WHERE vmid = ?").run(vmid);
+    await verifyGuestIdentity(identityRow);
+    db.prepare("UPDATE vms SET state = 'ready', error = NULL, progress = NULL WHERE vmid = ? AND user_id = ? AND guest_uid = ? AND guest_rtime = ? AND assignment_token = ? AND state = 'creating'")
+      .run(vmid, actor.account.id, identityRow.guest_uid, identityRow.guest_rtime, identityRow.assignment_token);
     audit(actor, vmid, done);
   } catch (err) {
-    db.prepare("UPDATE vms SET state = 'failed', error = ?, progress = NULL WHERE vmid = ?")
-      .run(String(err.message).slice(0, 500), vmid);
+    db.prepare("UPDATE vms SET state = 'failed', error = ?, progress = NULL WHERE vmid = ? AND user_id = ? AND assignment_token IS ? AND state = 'creating'")
+      .run(String(err.message).slice(0, 500), vmid, actor.account.id, assignment ?? null);
     audit(actor, vmid, failed, { error: err.message });
   } finally {
     invalidateGuestCache();
@@ -297,22 +341,30 @@ async function finishCreate(actor, node, vmid, cloneUpid, spec, tplRow, net, {
 }
 
 /** After Proxmox created a container: isolate it in the customer's network and start it. */
-async function finishContainer(actor, node, vmid, createUpid, net, { done = 'server_created', failed = 'server_create_failed' } = {}) {
+async function finishContainer(actor, node, vmid, createUpid, net, { marker, done = 'server_created', failed = 'server_create_failed' } = {}) {
   const path = `/nodes/${encodeURIComponent(node)}/lxc/${vmid}`;
   const progress = (text) => setProgress.run(text, vmid);
+  let assignment = db.prepare('SELECT assignment_token FROM vms WHERE vmid = ?').get(vmid)?.assignment_token;
   try {
+    const identityRow = await bindNewGuest(vmid, 'lxc', node, createUpid, marker, assignment);
+    assignment = identityRow.assignment_token;
     await waitTask(node, createUpid);
+    await verifyGuestIdentity(identityRow);
+    await pve.put(`${path}/config`, { delete: 'description' });
     if (net) {
       progress('Securing the network');
       await isolateGuest(path, net);
     }
     progress('Starting');
+    await verifyGuestIdentity(identityRow);
     await waitTask(node, await pve.post(`${path}/status/start`));
-    db.prepare("UPDATE vms SET state = 'ready', error = NULL, progress = NULL WHERE vmid = ?").run(vmid);
+    await verifyGuestIdentity(identityRow);
+    db.prepare("UPDATE vms SET state = 'ready', error = NULL, progress = NULL WHERE vmid = ? AND user_id = ? AND guest_uid = ? AND guest_rtime = ? AND assignment_token = ? AND state = 'creating'")
+      .run(vmid, actor.account.id, identityRow.guest_uid, identityRow.guest_rtime, identityRow.assignment_token);
     audit(actor, vmid, done);
   } catch (err) {
-    db.prepare("UPDATE vms SET state = 'failed', error = ?, progress = NULL WHERE vmid = ?")
-      .run(String(err.message).slice(0, 500), vmid);
+    db.prepare("UPDATE vms SET state = 'failed', error = ?, progress = NULL WHERE vmid = ? AND user_id = ? AND assignment_token IS ? AND state = 'creating'")
+      .run(String(err.message).slice(0, 500), vmid, actor.account.id, assignment ?? null);
     audit(actor, vmid, failed, { error: err.message });
   } finally {
     invalidateGuestCache();
@@ -349,8 +401,8 @@ export async function reinstallServer(req, row, input) {
   try {
     const vmid = row.vmid;
     const old = row.spec ? JSON.parse(row.spec) : {};
-    const guest = (await clusterGuests(true)).get(vmid) ?? null; // may be gone after a failed attempt
-    const oldCfg = guest ? await pve.get(`${guestPath(guest)}/config`) : {};
+    const guest = await verifyGuestIdentity(row);
+    const oldCfg = await pve.get(`${guestPath(guest)}/config`);
     const oldDisk = bootDiskKey(oldCfg);
     const isContainer = row.type === 'lxc';
     const mac = (isContainer ? containerMac(oldCfg.net0) : /=([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})/.exec(oldCfg.net0 ?? '')?.[1])
@@ -382,12 +434,14 @@ export async function reinstallServer(req, row, input) {
     const net = config.network.enabled ? await ensureNetwork(account.id) : null;
 
     // The row keeps the ID reserved: new creations skip IDs the panel knows.
-    db.prepare(`
+    await verifyGuestIdentity(row);
+    const updated = db.prepare(`
       UPDATE vms SET state = 'creating', error = NULL, progress = 'Removing the old installation', spec = ?, ostype = NULL
-      WHERE vmid = ?`).run(JSON.stringify({
+      WHERE vmid = ? AND assignment_token = ?`).run(JSON.stringify({
       cores: spec.cores, memoryMb: spec.memoryMb, diskGb: spec.diskGb, template: templateRef,
       hostname: spec.hostname, mac, reinstalledAt: new Date().toISOString(),
-    }), vmid);
+    }), vmid, row.assignment_token);
+    if (!updated.changes) throw new ProvisionError(409, 'The server assignment changed');
     // Things that belonged to the old installation
     db.prepare('DELETE FROM tasks WHERE vmid = ?').run(vmid);
     db.prepare('DELETE FROM tailscale WHERE vmid = ?').run(vmid);
@@ -396,18 +450,25 @@ export async function reinstallServer(req, row, input) {
     background = true;
     const actor = { account: { id: account.id }, ip: req.ip };
     (async () => {
+      let assignment = row.assignment_token;
       try {
         if (guest) {
-          const path = guestPath(guest);
-          if (guest.status !== 'stopped') await waitTask(guest.node, await pve.post(`${path}/status/stop`));
-          await waitTask(guest.node, await pve.del(path, { purge: 1, 'destroy-unreferenced-disks': 1 }));
+          let current = await verifyGuestIdentity(row);
+          if (current.status !== 'stopped') await waitTask(current.node, await pve.post(`${guestPath(current)}/status/stop`));
+          current = await verifyGuestIdentity(row);
+          await waitTask(current.node, await pve.del(guestPath(current), { purge: 1, 'destroy-unreferenced-disks': 1 }));
           invalidateGuestCache();
         }
+        const cleared = db.prepare('UPDATE vms SET guest_uid = NULL, guest_rtime = NULL WHERE vmid = ? AND user_id = ? AND guest_uid = ? AND guest_rtime = ? AND assignment_token = ?')
+          .run(vmid, row.user_id, row.guest_uid, row.guest_rtime, row.assignment_token);
+        if (!cleared.changes) throw new Error('The server assignment changed during reinstall');
+        assignment = db.prepare('SELECT assignment_token FROM vms WHERE vmid = ?').get(vmid)?.assignment_token;
+        const marker = `PVE Panel creation ${crypto.randomUUID()}`;
         if (isContainer) {
           setProgress.run('Creating the container', vmid);
           const upid = await serial(() => pve.post(`/nodes/${encodeURIComponent(ctRow.node)}/lxc`,
-            containerParams({ vmid, row: ctRow, spec, net, pool: config.pve.pool, mac })));
-          await finishContainer(actor, ctRow.node, vmid, upid, net, { done: 'server_reinstalled', failed: 'server_reinstall_failed' });
+            { ...containerParams({ vmid, row: ctRow, spec, net, pool: config.pve.pool, mac }), description: marker }));
+          await finishContainer(actor, ctRow.node, vmid, upid, net, { marker, done: 'server_reinstalled', failed: 'server_reinstall_failed' });
           return;
         }
         setProgress.run('Copying the image', vmid);
@@ -417,13 +478,14 @@ export async function reinstallServer(req, row, input) {
           full: 1,
           storage: tplRow.storage || undefined,
           pool: config.pve.pool,
+          description: marker,
         }));
         await finishCreate(actor, tpl.node, vmid, upid, spec, tplRow, net, {
-          mac, done: 'server_reinstalled', failed: 'server_reinstall_failed',
+          mac, marker, done: 'server_reinstalled', failed: 'server_reinstall_failed',
         });
       } catch (err) {
-        db.prepare("UPDATE vms SET state = 'failed', error = ?, progress = NULL WHERE vmid = ?")
-          .run(`Reinstalling failed: ${err.message}`.slice(0, 500), vmid);
+        db.prepare("UPDATE vms SET state = 'failed', error = ?, progress = NULL WHERE vmid = ? AND user_id = ? AND assignment_token IS ? AND state = 'creating'")
+          .run(`Reinstalling failed: ${err.message}`.slice(0, 500), vmid, actor.account.id, assignment ?? null);
         audit(actor, vmid, 'server_reinstall_failed', { error: err.message });
         invalidateGuestCache();
       } finally {
@@ -467,8 +529,7 @@ export async function resizeServer(req, row, { cores, memoryMb, diskGb, restart 
   if (resizing.has(row.vmid)) throw new ProvisionError(409, 'This server is already being resized');
   resizing.add(row.vmid);
   try {
-    const guest = (await clusterGuests(true)).get(row.vmid);
-    if (!guest) throw new ProvisionError(404, 'Server not found');
+    const guest = await verifyGuestIdentity(row);
     const path = guestPath(guest);
     const cfg = await pve.get(`${path}/config`); // includes pending values
     const windows = /^w/.test(cfg.ostype ?? '');
@@ -502,12 +563,14 @@ export async function resizeServer(req, row, { cores, memoryMb, diskGb, restart 
     const running = guest.status === 'running';
     const container = guest.type === 'lxc'; // containers take new CPU/memory limits right away
     if (cpuMemChanged) {
+      await verifyGuestIdentity(row);
       await pve.put(`${path}/config`, container
         ? { cores: next.cores, memory: next.memoryMb }
         : { cores: next.cores, sockets: 1, memory: next.memoryMb });
     }
     if (diskChanged) {
       try {
+        await verifyGuestIdentity(row);
         await waitTask(guest.node, await pve.put(`${path}/resize`, { disk, size: `${next.diskGb}G` }));
       } catch (err) {
         throw new ProvisionError(502, `Proxmox could not enlarge the disk: ${err.message}`
@@ -527,6 +590,7 @@ export async function resizeServer(req, row, { cores, memoryMb, diskGb, restart 
         windowsDisk = 'not-running';
       } else {
         try {
+          await verifyGuestIdentity(row);
           const r = await agentExec(path, [
             'powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
             '-EncodedCommand', Buffer.from(WIN_EXTEND_C, 'utf16le').toString('base64'),
@@ -540,6 +604,7 @@ export async function resizeServer(req, row, { cores, memoryMb, diskGb, restart 
 
     let restartTask = null;
     if (cpuMemChanged && running && restart && !container) {
+      await verifyGuestIdentity(row);
       restartTask = await pve.post(`${path}/status/reboot`); // a Proxmox restart applies pending changes
       invalidateGuestCache();
     }
@@ -569,25 +634,28 @@ export async function deleteServer(req, row) {
     audit(req, row.vmid, 'server_deleted');
     return { removed: true };
   }
-  if (guest.status !== 'stopped') {
+  const checked = await verifyGuestIdentity(row);
+  if (checked.status !== 'stopped') {
     throw new ProvisionError(409, 'Shut down the server before deleting it');
   }
 
-  const path = guestPath(guest); // VM or container
+  const path = guestPath(checked); // VM or container
   const upid = await pve.del(path, { purge: 1, 'destroy-unreferenced-disks': 1 });
-  db.prepare("UPDATE vms SET state = 'deleting' WHERE vmid = ?").run(row.vmid);
+  db.prepare("UPDATE vms SET state = 'deleting' WHERE vmid = ? AND assignment_token = ?").run(row.vmid, row.assignment_token);
   audit(req, row.vmid, 'server_delete_started');
 
   const actor = { account: { id: req.account.id }, ip: req.ip };
-  waitTask(guest.node, upid)
+  waitTask(checked.node, upid)
     .then(async () => {
-      db.prepare('DELETE FROM vms WHERE vmid = ?').run(row.vmid);
+      const removed = db.prepare('DELETE FROM vms WHERE vmid = ? AND user_id = ? AND guest_uid = ? AND guest_rtime = ? AND assignment_token = ?')
+        .run(row.vmid, row.user_id, row.guest_uid, row.guest_rtime, row.assignment_token);
+      if (!removed.changes) return;
       audit(actor, row.vmid, 'server_deleted');
-      await forgetServerBackups(row.vmid, guest.node);
+      await forgetServerBackups(row.vmid, checked.node);
     })
     .catch((err) => {
-      db.prepare("UPDATE vms SET state = 'failed', error = ? WHERE vmid = ?")
-        .run(`Deleting failed: ${err.message}`.slice(0, 500), row.vmid);
+      db.prepare("UPDATE vms SET state = 'failed', error = ? WHERE vmid = ? AND user_id = ? AND guest_uid = ? AND guest_rtime = ? AND assignment_token = ?")
+        .run(`Deleting failed: ${err.message}`.slice(0, 500), row.vmid, row.user_id, row.guest_uid, row.guest_rtime, row.assignment_token);
     })
     .finally(invalidateGuestCache);
 

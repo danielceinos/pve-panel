@@ -238,7 +238,7 @@ A resource that does not belong to the signed-in customer is returned as **404**
 
 ### Requirements
 
-- Proxmox VE 8 or 9
+- Proxmox VE with pve-manager **9.2.33 or newer on every node**
 - Node.js **22.13+** for a native installation (use the newest patch release of 22 or 24: at least 22.23.4 / 24.22.1 for the October 2026 security fixes)
 - or Docker / Docker Compose (also Portainer or a NAS Docker app)
 - A dedicated Proxmox API user/token
@@ -258,8 +258,6 @@ pveum user add panel@pve --comment "PVE Panel"
 pveum role add PanelCustomer --privs \
 "VM.Audit VM.PowerMgmt VM.Console VM.Snapshot VM.Snapshot.Rollback VM.GuestAgent.Audit"
 
-# On PVE 8 use VM.Monitor instead of VM.GuestAgent.Audit.
-
 pveum pool add customers
 pveum acl modify /pool/customers --users panel@pve --roles PanelCustomer
 
@@ -275,13 +273,18 @@ Add customer-managed systems to the dedicated pool:
 pveum pool modify customers --vms 101,102
 ```
 
-Systems outside the configured customer pool remain outside the panel's effective permission scope.
+Without the optional `/vms` audit grant below, systems outside the customer pool remain outside the panel's effective permission scope.
+
+Existing panel assignments need a manual check and reassignment after upgrading. Confirm the guest and its customer in Proxmox first; a matching VMID alone is not enough. Guests without Proxmox identity metadata remain unavailable until an administrator verifies them.
 
 ### Additional permissions for self-service provisioning
 
 Only add these permissions when customers should be allowed to create servers:
 
 ```bash
+pveum role add PanelGuestAudit --privs "VM.Audit"
+pveum acl modify /vms --users panel@pve --roles PanelGuestAudit
+
 pveum role modify PanelCustomer --append 1 \
   --privs "VM.Allocate VM.Clone VM.Config.CPU VM.Config.Memory VM.Config.Disk VM.Config.Cloudinit VM.Config.Options VM.Config.Network Datastore.AllocateSpace Datastore.Audit"
 
@@ -297,6 +300,7 @@ pveum acl modify /storage/VMStorage \
 ```
 
 Newly provisioned servers are automatically added to the pool defined by `PVE_POOL`.
+The `/vms` audit grant lets the panel read guest metadata across the cluster while a new guest is still being created and has not joined its pool. It does not grant power or configuration rights.
 
 ### Rights per feature
 
@@ -305,7 +309,7 @@ Add only what you use. The **Setup check** in the admin portal checks exactly th
 | Feature | Path | Privileges |
 |---|---|---|
 | Basics | `/pool/customers` | `VM.Audit VM.PowerMgmt VM.Console VM.Snapshot VM.Snapshot.Rollback VM.GuestAgent.Audit`¹ |
-| Customers create servers | `/pool/customers`, `/pool/templates`, `/storage/<disk storage>` | see above |
+| Customers create servers | `/vms`, `/pool/customers`, `/pool/templates`, `/storage/<disk storage>` | see above |
 | Containers from images (LXC) | `/storage/<image storage>` (e.g. `/storage/local`) | `Datastore.Audit` |
 | Windows templates, Tailscale, Windows updates | `/pool/customers` | `VM.GuestAgent.Unrestricted`¹ |
 | Customer networks | `/sdn` (inherited by `/sdn/zones/<zone>`) | `SDN.Audit SDN.Allocate SDN.Use` |
@@ -313,7 +317,7 @@ Add only what you use. The **Setup check** in the admin portal checks exactly th
 | Backups | `/pool/customers`, `/storage/<backup storage>` | `VM.Backup VM.Config.HWType VM.Config.CDROM` · `Datastore.AllocateSpace Datastore.Audit` |
 | Setup check sees the datacenter firewall (optional) | `/` with `--propagate 0` | `Sys.Audit` |
 
-¹ Proxmox VE 8: `VM.Monitor` instead of `VM.GuestAgent.*`.
+¹ Guest ownership requires Proxmox VE 9.2.33 or newer.
 
 ```bash
 # Customer networks
@@ -863,7 +867,7 @@ Details: [Server expiry](https://sebastianflint.github.io/pve-panel/docs/adminis
 | Group | Checks |
 |---|---|
 | Proxmox connection | reachable, token accepted, version, certificate verified, clock |
-| Permissions | the token's rights on pool, templates, storage, SDN and VPN gateway — only for features you use; PVE 8 and 9 privilege names |
+| Permissions | the token's rights on the pool, guest audit path, templates, storage, SDN and VPN gateway — only for features you use |
 | Customer servers | assigned servers still exist and are in the pool |
 | Templates | still a template, guest agent on, cloud-init drive, free space on the target storage |
 | Customer networks | SDN zone with DHCP, VNets present, unapplied SDN changes, datacenter firewall, every customer server isolated |

@@ -2,7 +2,7 @@
 
 import { db, audit } from './db.js';
 import { config } from './config.js';
-import { pve, clusterGuests, guestPath, waitTask, invalidateGuestCache } from './pve.js';
+import { pve, clusterGuests, guestPath, waitTask, invalidateGuestCache, verifyGuestIdentity } from './pve.js';
 import { removeNetwork, guestsUsingVnet } from './network.js';
 import { syncGateway } from './vpn.js';
 import { forgetServerBackups } from './backups.js';
@@ -24,19 +24,30 @@ export function isProtected(vmid, guest) {
  * Stops a server if needed, destroys it with its disks and snapshots, and
  * removes it from the panel. Resolves when Proxmox has finished.
  */
-export async function destroyServer(actor, vmid) {
+export async function destroyServer(actor, vmid, expected) {
+  const row = db.prepare('SELECT * FROM vms WHERE vmid = ?').get(vmid);
+  if (!row) throw new CleanupError(404, 'Server not found');
+  if (expected && (row.user_id !== expected.user_id || row.assignment_token !== expected.assignment_token
+      || row.guest_uid !== expected.guest_uid || row.guest_rtime !== expected.guest_rtime)) {
+    throw new CleanupError(409, 'The server assignment changed during deletion');
+  }
   const guest = (await clusterGuests(true)).get(vmid);
   if (isProtected(vmid, guest)) throw new CleanupError(403, `Server ${vmid} is protected and can't be deleted here`);
 
   if (guest) {
-    const path = guestPath(guest);
-    db.prepare("UPDATE vms SET state = 'deleting' WHERE vmid = ?").run(vmid);
-    if (guest.status !== 'stopped') {
-      await waitTask(guest.node, await pve.post(`${path}/status/stop`));
+    const checked = await verifyGuestIdentity(row);
+    const path = guestPath(checked);
+    const marked = db.prepare("UPDATE vms SET state = 'deleting' WHERE vmid = ? AND assignment_token IS ?").run(vmid, row.assignment_token);
+    if (!marked.changes) throw new CleanupError(409, 'The server assignment changed during deletion');
+    if (checked.status !== 'stopped') {
+      await waitTask(checked.node, await pve.post(`${path}/status/stop`));
     }
-    await waitTask(guest.node, await pve.del(path, { purge: 1, 'destroy-unreferenced-disks': 1 }));
+    const current = await verifyGuestIdentity(row);
+    await waitTask(current.node, await pve.del(guestPath(current), { purge: 1, 'destroy-unreferenced-disks': 1 }));
   }
-  db.prepare('DELETE FROM vms WHERE vmid = ?').run(vmid);
+  const removed = db.prepare('DELETE FROM vms WHERE vmid = ? AND user_id = ? AND guest_uid IS ? AND guest_rtime IS ? AND assignment_token IS ?')
+    .run(vmid, row.user_id, row.guest_uid, row.guest_rtime, row.assignment_token);
+  if (!removed.changes) throw new CleanupError(409, 'The server assignment changed during deletion');
   db.prepare('DELETE FROM tasks WHERE vmid = ?').run(vmid);
   invalidateGuestCache();
   await forgetServerBackups(vmid, guest?.node);
@@ -88,13 +99,14 @@ export function startCustomerDeletion(req, userId, { keepAssigned = false, keepN
 
   (async () => {
     try {
-      const servers = db.prepare('SELECT vmid, created_by_customer FROM vms WHERE user_id = ?').all(userId);
+      const servers = db.prepare('SELECT * FROM vms WHERE user_id = ?').all(userId);
       for (const s of servers) {
         if (keepAssigned && !s.created_by_customer) {
-          db.prepare('DELETE FROM vms WHERE vmid = ?').run(s.vmid);
+          db.prepare('DELETE FROM vms WHERE vmid = ? AND user_id = ? AND guest_uid IS ? AND guest_rtime IS ? AND assignment_token IS ?')
+            .run(s.vmid, s.user_id, s.guest_uid, s.guest_rtime, s.assignment_token);
           audit(actor, s.vmid, 'admin_vm_unassign');
         } else {
-          await destroyServer(actor, s.vmid);
+          await destroyServer(actor, s.vmid, s);
         }
       }
 
