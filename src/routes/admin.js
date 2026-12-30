@@ -24,6 +24,7 @@ import { containerImages, containerStorages, forgetImageCache } from '../contain
 import { networkOf, allNetworks } from '../network.js';
 import { adminOverview, removeDevice, syncGateway } from '../vpn.js';
 import { config } from '../config.js';
+import { authEpoch, securityVersion, sessionIsValid } from '../sessions.js';
 
 const PASSWORD = { type: 'string', minLength: 12, maxLength: 200 };
 
@@ -94,6 +95,11 @@ export default async function adminRoutes(app) {
 
     // Invited users choose their own password through the link.
     const hash = invite ? unusablePassword() : await bcrypt.hash(password, 12);
+    const actor = db.prepare('SELECT is_admin, deleting, security_version FROM users WHERE id = ?').get(req.account.id);
+    if (!actor || !actor.is_admin || actor.deleting || actor.security_version !== req.user.sv
+        || !sessionIsValid(req.sessionId, req.account.id, 'admin', req.user.sv)) {
+      return reply.code(401).send({ error: 'Sign in to continue' });
+    }
     const { lastInsertRowid } = db.prepare(
       'INSERT INTO users (email, password_hash, is_admin, totp_required, password_set) VALUES (?, ?, ?, ?, ?)',
     ).run(clean, hash, isAdmin ? 1 : 0, requireTotp ? 1 : 0, invite ? 0 : 1);
@@ -195,13 +201,20 @@ export default async function adminRoutes(app) {
       return badRequest(reply, "You can't remove your own admin rights");
     }
     if (password) {
+      const epoch = authEpoch();
       const hash = await bcrypt.hash(password, 12);
-      db.prepare(`UPDATE users SET password_hash = ?, password_set = 1, invite_token_hash = NULL, invite_expires = NULL
+      if (epoch !== authEpoch() || securityVersion(req.account.id) !== req.user.sv
+          || !sessionIsValid(req.sessionId, req.account.id, 'admin', req.user.sv)) {
+        return reply.code(401).send({ error: 'Sign in to continue' });
+      }
+      db.prepare(`UPDATE users SET password_hash = ?, password_set = 1, invite_token_hash = NULL, invite_expires = NULL,
+                   security_version = security_version + 1
                   WHERE id = ?`).run(hash, id);
       audit(req, null, 'admin_password_reset', { email: user.email });
     }
     if (typeof isAdmin === 'boolean') {
-      db.prepare('UPDATE users SET is_admin = ? WHERE id = ?').run(isAdmin ? 1 : 0, id);
+      db.prepare(`UPDATE users SET is_admin = ?, security_version = security_version + (is_admin != ?) WHERE id = ?`)
+        .run(isAdmin ? 1 : 0, isAdmin ? 1 : 0, id);
       audit(req, null, isAdmin ? 'admin_grant' : 'admin_revoke', { email: user.email });
     }
     if ('maxBackups' in req.body) {
@@ -209,7 +222,9 @@ export default async function adminRoutes(app) {
       audit(req, null, 'admin_backup_limit', { email: user.email, maxBackups: req.body.maxBackups });
     }
     if (typeof req.body.totpRequired === 'boolean') {
-      db.prepare('UPDATE users SET totp_required = ? WHERE id = ?').run(req.body.totpRequired ? 1 : 0, id);
+      const required = req.body.totpRequired ? 1 : 0;
+      db.prepare(`UPDATE users SET totp_required = ?, security_version = security_version + (totp_required != ?) WHERE id = ?`)
+        .run(required, required, id);
       audit(req, null, req.body.totpRequired ? 'admin_twofa_require' : 'admin_twofa_unrequire', { email: user.email });
     }
     if ('expiryMode' in req.body || 'expirySelfExtend' in req.body) {
@@ -232,7 +247,8 @@ export default async function adminRoutes(app) {
     }
     if (req.body.unlinkSso) {
       // The next single sign-on links again by verified email (or is refused).
-      db.prepare('UPDATE users SET oidc_issuer = NULL, oidc_subject = NULL WHERE id = ?').run(id);
+      db.prepare(`UPDATE users SET oidc_issuer = NULL, oidc_subject = NULL,
+                  security_version = security_version + (oidc_issuer IS NOT NULL OR oidc_subject IS NOT NULL) WHERE id = ?`).run(id);
       audit(req, null, 'admin_sso_unlink', { email: user.email });
     }
     if (req.body.resetTotp) {

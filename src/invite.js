@@ -75,9 +75,22 @@ export async function acceptInvitation(req, token, password) {
   if (!r) throw Object.assign(new Error('This link is not valid. Ask for a new invitation.'), { statusCode: 400, expose: true });
   if (r.expired) throw Object.assign(new Error('This link has expired. Ask for a new invitation.'), { statusCode: 400, expose: true });
   const hashPw = await bcrypt.hash(password, 12);
-  db.prepare(`
-    UPDATE users SET password_hash = ?, password_set = 1, invite_token_hash = NULL, invite_expires = NULL
-    WHERE id = ?`).run(hashPw, r.user.id);
+  const current = findByToken(token);
+  if (!current || current.expired || current.user.id !== r.user.id
+      || current.user.security_version !== r.user.security_version) {
+    throw Object.assign(new Error('This link is not valid. Ask for a new invitation.'), { statusCode: 400, expose: true });
+  }
+  // One-time use and credential change in the same update: only the request
+  // that still sees this token can set the password, and every old session,
+  // pending sign-in and earlier link stops working.
+  const changed = db.prepare(`
+    UPDATE users SET password_hash = ?, password_set = 1, invite_token_hash = NULL, invite_expires = NULL,
+                     security_version = security_version + 1
+    WHERE id = ? AND invite_token_hash = ? AND security_version = ? AND deleting = 0`)
+    .run(hashPw, r.user.id, hash(token), r.user.security_version);
+  if (!changed.changes) {
+    throw Object.assign(new Error('This link is not valid. Ask for a new invitation.'), { statusCode: 400, expose: true });
+  }
   audit({ account: r.user, ip: req.ip }, null, 'invite_accepted', { email: r.user.email });
   return { email: r.user.email };
 }

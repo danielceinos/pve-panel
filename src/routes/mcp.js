@@ -52,23 +52,27 @@ function withDefined(obj, keys) {
 
 /** Calls the panel's own customer API as the token's user. */
 async function panelApi(req, app, method, url, payload) {
-  const token = app.jwt.sign({ sub: req.account.id, scope: 'customer' }, { expiresIn: '60s' });
-  const res = await app.inject({
-    method,
-    url,
-    payload,
-    headers: { authorization: `Bearer ${token}` },
-    remoteAddress: req.ip,
-  });
-  let data = null;
-  if (res.body) {
-    try { data = JSON.parse(res.body); } catch { data = res.body; }
+  const internal = app.createInternalSession(req.account.id, { method, url });
+  try {
+    const res = await app.inject({
+      method,
+      url,
+      payload,
+      headers: { authorization: `Bearer ${internal.token}` },
+      remoteAddress: req.ip,
+    });
+    let data = null;
+    if (res.body) {
+      try { data = JSON.parse(res.body); } catch { data = res.body; }
+    }
+    if (res.statusCode >= 400) {
+      const message = data?.error || (typeof data === 'string' && data) || `Request failed (${res.statusCode})`;
+      throw new Error(message);
+    }
+    return data;
+  } finally {
+    internal.end();
   }
-  if (res.statusCode >= 400) {
-    const message = data?.error || (typeof data === 'string' && data) || `Request failed (${res.statusCode})`;
-    throw new Error(message);
-  }
-  return data;
 }
 
 const TOOLS = [

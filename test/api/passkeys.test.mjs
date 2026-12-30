@@ -104,7 +104,8 @@ test('adding a passkey with an older session needs the password', async () => {
   // a session token issued 30 minutes ago (same signing key as the test panel)
   const enc = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
   const iat = Math.floor(Date.now() / 1000) - 1800;
-  const unsigned = `${enc({ alg: 'HS256', typ: 'JWT' })}.${enc({ sub: lena.userId ?? 2, scope: 'customer', iat, exp: iat + 7200 })}`;
+  const claims = JSON.parse(Buffer.from(lena.cookies.get('panel_session').split('.')[1], 'base64url'));
+  const unsigned = `${enc({ alg: 'HS256', typ: 'JWT' })}.${enc({ ...claims, iat, exp: iat + 7200 })}`;
   const sig = crypto.createHmac('sha256', 'test-secret-test-secret-test-secret').update(unsigned).digest('base64url');
   lena.cookies.set('panel_session', `${unsigned}.${sig}`);
   const me = await lena.get('/api/auth/me');
@@ -144,4 +145,40 @@ test('removing passkeys (own, or by the admin) ends their use', async () => {
   assert.equal(mfa.passkeyCount, 1);
   await a.patch(`/api/admin/users/${mfa.id}`, { removePasskeys: true });
   assert.equal((await a.get('/api/admin/users')).json.find((u) => u.email === 'mfa@example.com').passkeyCount, 0);
+});
+
+test('passkey challenges are bound to their portal, session and account security state', async () => {
+  const admin = await stack.adminSession();
+  const email = 'passkey-session@example.com';
+  const password = 'another-long-password';
+  const created = await admin.post('/api/admin/users', { email, password, isAdmin: true });
+  assert.equal(created.status, 201);
+  const customer = await signedIn(email);
+  const adminPortal = new Session(atLocalhost(stack.adminUrl));
+  assert.equal((await adminPortal.post('/api/auth/login', { email, password })).status, 200);
+  const device = new SoftAuthenticator(base);
+  assert.equal((await register(customer, device)).status, 201);
+  assert.equal((await adminPortal.get('/api/auth/me')).status, 401);
+  assert.equal((await adminPortal.post('/api/auth/login', { email, password })).status, 200);
+
+  const options = (await customer.post('/api/auth/passkey/options')).json;
+  const wrongPortal = await adminPortal.post('/api/auth/passkey/verify', { key: options.key, response: device.get(options.options) });
+  assert.equal(wrongPortal.status, 401);
+  assert.equal((await passkeySignIn(new Session(base), device)).status, 200);
+
+  const registering = (await customer.post('/api/account/passkeys/options', {})).json;
+  const response = new SoftAuthenticator(base).create(registering.options);
+  assert.equal((await adminPortal.post('/api/account/passkeys', { key: registering.key, response })).status, 400);
+
+  const pending = (await customer.post('/api/account/passkeys/options', {})).json;
+  const pendingResponse = new SoftAuthenticator(base).create(pending.options);
+  assert.equal((await customer.post('/api/auth/logout')).status, 204);
+  const newSession = await signedIn(email);
+  assert.equal((await newSession.post('/api/account/passkeys', { key: pending.key, response: pendingResponse })).status, 400);
+
+  const login = (await newSession.post('/api/auth/passkey/options')).json;
+  const loginResponse = device.get(login.options);
+  assert.equal((await admin.patch(`/api/admin/users/${created.json.id}`, { password: 'a-new-long-password' })).status, 200);
+  assert.equal((await new Session(base).post('/api/auth/passkey/verify', { key: login.key, response: loginResponse })).status, 401);
+  assert.equal((await passkeySignIn(new Session(base), device)).status, 200);
 });

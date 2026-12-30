@@ -1039,6 +1039,7 @@ Key controls include:
 - Application-level ownership validation
 - Separate customer and admin HTTP servers
 - Separate customer/admin sessions
+- Server-side session revocation on sign-out and account security changes
 - Admin interface bound to localhost by default
 - `httpOnly` session cookies
 - `SameSite=Strict`
@@ -1056,6 +1057,13 @@ Key controls include:
 - Restricted VPN routing
 - Proxmox API token kept server-side
 - No secrets in the container image
+
+Session records and account security versions are added to the database on upgrade.
+Existing session cookies are signed out and users must sign in again. Password,
+two-factor, passkey, and admin-rights changes revoke affected sessions.
+Because passkey and single sign-on challenges do not identify their account at
+the start, an account security change also cancels outstanding challenges for
+other users. They can start signing in again.
 
 ### TLS to Proxmox
 
