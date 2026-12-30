@@ -33,7 +33,7 @@ web/
   admin/             admin interface (served on ADMIN_PORT)
   shared/            styles, icons (icons.js) and helpers used by both
 scripts/             user:create, vm:assign, user:reset-2fa and db:backup CLI helpers
-Dockerfile, docker-compose.yml, Caddyfile   container setup (optional HTTPS via Caddy)
+Dockerfile, docker-compose.yml, docker-compose.caddy.yml, Caddyfile   container setup (optional HTTPS via Caddy)
 deploy/docker-compose.yml                    run the prebuilt image from ghcr.io
 .github/                                     image build workflow, Dependabot
 ```

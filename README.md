@@ -56,7 +56,7 @@ The browser **never communicates directly with Proxmox VE** and never receives t
 ┌──────────────────────┐
 │      Customers       │
 └──────────┬───────────┘
-           │ HTTPS :3000
+           │ HTTPS :443 (reverse proxy)
            ▼
 ┌──────────────────────────────────────────────┐
 │                  PVE Panel                   │
@@ -398,8 +398,14 @@ Default endpoints:
 
 | Interface | Address | Exposure |
 |---|---|---|
-| Customer portal | `http://host:3000` | Customer-facing |
+| Customer portal | `http://127.0.0.1:3000` | Localhost only by default |
 | Admin portal | `http://127.0.0.1:3001` | Localhost only by default |
+
+For production, put a reverse proxy on the same host in front of
+`127.0.0.1:3000`, set `TRUSTED_PROXIES=127.0.0.1` (or the proxy's address), and
+keep `COOKIE_SECURE=true`. For direct LAN access without a proxy, set `HOST` to
+the private interface address (or `0.0.0.0` behind a firewall) and keep the port
+closed on your router.
 
 For local HTTP testing, set:
 
@@ -420,6 +426,13 @@ cp example.env .env
 # fill in PVE_* and a long random JWT_SECRET (openssl rand -base64 48)
 docker compose up -d --build
 ```
+
+The customer panel port is published on `127.0.0.1:3000` only by default; the
+admin port stays on `127.0.0.1:3001`. For direct LAN access without a reverse
+proxy, set `PANEL_BIND` in `.env` to the host's LAN address (or `0.0.0.0` behind
+a firewall), or keep the loopback binding and put a private reverse proxy in
+front. The panel trusts forwarding headers only from addresses in
+`TRUSTED_PROXIES` (empty by default); `ADMIN_TRUSTED_PROXIES` is separate.
 
 Create the first administrator inside the container:
 
@@ -469,6 +482,11 @@ move. Keep the previous pinned image for rollback. Then deploy:
 docker compose up -d
 ```
 
+These Compose and Portainer examples publish the customer panel on
+`127.0.0.1:3000` only. For direct LAN access set `PANEL_BIND` to the host's LAN
+address (or `0.0.0.0` behind a firewall), or use a private reverse proxy and
+list its actual connecting address seen inside the container in `TRUSTED_PROXIES`.
+
 ### Portainer
 
 Paste `deploy/docker-compose.portainer.yml` into **Stacks → Add stack → Web editor** and enter the settings under **Environment variables** (or load your `.env`).
@@ -477,7 +495,8 @@ Paste `deploy/docker-compose.portainer.yml` into **Stacks → Add stack → Web 
 
 ### HTTPS with Caddy
 
-The repository includes a `Caddyfile`.
+The repository includes a `Caddyfile` and a small Compose override that removes
+the host-published panel port.
 
 Set:
 
@@ -487,11 +506,20 @@ PANEL_PUBLIC_URL=https://panel.example.com
 COOKIE_SECURE=true
 ```
 
-Then start the HTTPS profile:
+Then start the HTTPS profile with the override:
 
 ```bash
-docker compose --profile https up -d --build
+docker compose -f docker-compose.yml -f docker-compose.caddy.yml --profile https up -d --build
 ```
+
+Only Caddy publishes customer ports 80 and 443. The admin port remains on host
+loopback. Caddy and the panel share a dedicated Compose network; do not attach
+untrusted containers to it. Caddy gets a fixed address, and the override sets
+`TRUSTED_PROXIES` to that address. Client addresses and the HTTPS scheme reach
+the panel. If `172.30.0.0/24` clashes with an existing network, set a free
+`PANEL_PROXY_SUBNET`, `PANEL_PROXY_CADDY_IP` and `PANEL_PROXY_PANEL_IP` as in
+`example.env`. The trust setting follows the Caddy address automatically. The
+override requires Docker Compose 2.24.4 or newer for `!override`.
 
 Caddy handles certificate issuance and WebSocket proxying for the browser console.
 
@@ -1172,6 +1200,17 @@ See [Production hardening](https://sebastianflint.github.io/pve-panel/docs/secur
 
 The customer portal can be placed behind an existing reverse proxy.
 
+The panel ignores `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` unless the connecting
+address is listed in `TRUSTED_PROXIES` (comma-separated IP addresses or CIDRs;
+empty by default). Add only your proxy's address, for example `127.0.0.1` for a
+native NGINX on the same host. The admin port has its own `ADMIN_TRUSTED_PROXIES`
+list. Do not add broad ranges such as `0.0.0.0/0`. Keep the panel port on
+loopback or a private interface and publish only the reverse proxy.
+Trusting loopback also trusts every local process that can connect. For Docker,
+the peer address seen by the container can be a Docker gateway, not 127.0.0.1;
+check it before configuring trust. Do not trust a shared gateway if direct
+clients can arrive through it. Use a dedicated proxy network instead.
+
 WebSocket upgrades are required for the integrated console.
 
 Example NGINX configuration:
@@ -1184,8 +1223,9 @@ server {
     location / {
         proxy_pass http://127.0.0.1:3000;
 
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Host panel.example.com;
+        proxy_set_header X-Forwarded-Host panel.example.com;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
 
         proxy_http_version 1.1;
@@ -1194,6 +1234,13 @@ server {
         proxy_read_timeout 1h;
     }
 }
+```
+
+With that native NGINX set:
+
+```env
+TRUSTED_PROXIES=127.0.0.1
+COOKIE_SECURE=true
 ```
 
 ---
@@ -1382,6 +1429,7 @@ Only these file names (`logo.*`, `os-windows.*`, `os-linux.*`) are served, with 
 │   └── release.yml
 ├── Dockerfile
 ├── docker-compose.yml
+├── docker-compose.caddy.yml
 ├── Caddyfile
 ├── example.env
 ├── LICENSE

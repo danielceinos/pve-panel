@@ -44,5 +44,12 @@ Plain `http://` and `PVE_VERIFY_TLS=false` fail at startup unless you explicitly
 opt in for local development with `NODE_ENV=development` and
 `PVE_ALLOW_INSECURE=true`; never do that on a real deployment.
 
-For local testing of the panel over plain http, set `COOKIE_SECURE=false`,
-otherwise the browser won't store the session cookie.
+The customer panel listens on `127.0.0.1:3000` by default, and the admin portal
+on `127.0.0.1:3001`. Put a reverse proxy on the same host in front of the
+customer panel and set `TRUSTED_PROXIES=127.0.0.1` so it receives the real client
+address and HTTPS scheme (see [HTTPS and reverse proxy](reverse-proxy.md)). For
+direct LAN access, set `HOST` to the private/LAN address (or `0.0.0.0` behind a
+firewall) and keep the port closed on your router.
+
+For local testing of the panel over plain HTTP, set `COOKIE_SECURE=false` so
+the browser can store the session cookie.

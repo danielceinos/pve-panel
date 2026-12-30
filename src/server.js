@@ -7,7 +7,7 @@ import rateLimit from '@fastify/rate-limit';
 import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
 
-import { config } from './config.js';
+import { config, trustProxySetting } from './config.js';
 import { db, recoverInterruptedWork } from './db.js';
 import { bootstrapAdmin } from './bootstrap.js';
 import { versionInfo, updateStatus } from './version.js';
@@ -105,10 +105,11 @@ async function brandingFiles(app) {
   });
 }
 
-async function buildServer(name, setup) {
+async function buildServer(name, trustedProxies, setup) {
   const app = Fastify({
     logger: { base: { server: name } },
-    trustProxy: true, // run behind nginx/Caddy terminating TLS
+    // Only forwarding headers from the configured proxies are honoured.
+    trustProxy: trustProxySetting(trustedProxies),
     bodyLimit: 64 * 1024,
   });
   app.setErrorHandler(errorHandler);
@@ -132,7 +133,7 @@ async function buildServer(name, setup) {
 
 // ---- Customer panel ---------------------------------------------------------
 // Contains no admin routes at all.
-const customer = await buildServer('customer', async (app) => {
+const customer = await buildServer('customer', config.trustedProxies, async (app) => {
   await app.register(websocket, { options: { maxPayload: 16 * 1024 * 1024 } });
   await app.register(authPlugin, { scope: 'customer' });
   await app.register(vmRoutes);
@@ -153,7 +154,7 @@ const customer = await buildServer('customer', async (app) => {
 });
 
 // ---- Admin interface --------------------------------------------------------
-const admin = await buildServer('admin', async (app) => {
+const admin = await buildServer('admin', config.adminTrustedProxies, async (app) => {
   await app.register(authPlugin, { scope: 'admin' });
   await app.register(adminRoutes);
 
@@ -164,6 +165,8 @@ const admin = await buildServer('admin', async (app) => {
 });
 
 admin.log.info(`pve-panel ${versionInfo.version}${versionInfo.commit ? ` (${versionInfo.commit.slice(0, 7)})` : ''}, Node ${process.version}`);
+if (config.trustedProxies.length) admin.log.info(`Trusted customer proxies: ${config.trustedProxies.join(', ')}`);
+if (config.adminTrustedProxies.length) admin.log.info(`Trusted admin proxies: ${config.adminTrustedProxies.join(', ')}`);
 recoverInterruptedWork();
 bootstrapAdmin(admin.log);
 startExpiryScheduler(admin.log);

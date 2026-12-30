@@ -17,10 +17,14 @@ nothing is built on the NAS. The steps below describe building on the NAS instea
    For the first start add
    `INITIAL_ADMIN_EMAIL` and `INITIAL_ADMIN_PASSWORD` (at least 12 characters):
    the panel creates that administrator on first start if no accounts exist.
-   While testing over plain `http://<nas-ip>:3000`, set `COOKIE_SECURE=false`.
+   The Compose file binds the customer port to loopback by default. For direct
+   LAN access over `http://<nas-ip>:3000`, set `PANEL_BIND` to the NAS's LAN IP
+   (or `0.0.0.0` behind your router firewall) and `COOKIE_SECURE=false` only
+   while testing plain http. Prefer the Caddy profile or a private reverse proxy
+   with its address in `TRUSTED_PROXIES` and `COOKIE_SECURE=true`.
 2. **Upload:** in the UGOS **Files** app, open the `docker` shared folder, create a
    folder `pve-panel` and upload the project into it: `Dockerfile`,
-   `docker-compose.yml`, `Caddyfile`, `package.json`, `package-lock.json`, `.env`
+   `docker-compose.yml`, `docker-compose.caddy.yml`, `Caddyfile`, `package.json`, `package-lock.json`, `.env`
    and the folders `src`, `web`, `scripts`, `docs`. Don't upload `node_modules`.
    Check that `.env` really arrived as `.env` (not `.env.txt`).
 3. **Deploy:** open the **Docker** app, go to **Project**, click **Create**, name it
@@ -28,8 +32,9 @@ nothing is built on the NAS. The steps below describe building on the NAS instea
    `docker-compose.yml` is used; start the deployment. The first build downloads
    the Node image and dependencies and takes a few minutes. The container should
    then show as running and, after about 20 seconds, healthy.
-4. **Sign in** at `http://<nas-ip>:3000` (customer panel) with the initial admin,
-   then remove `INITIAL_ADMIN_PASSWORD` from `.env` on the NAS.
+4. **Sign in** at `http://<nas-ip>:3000` (customer panel, with `PANEL_BIND` set
+   for LAN access as above) with the initial admin, then remove
+   `INITIAL_ADMIN_PASSWORD` from `.env` on the NAS.
 5. **Let the NAS reach Proxmox:** add the NAS's IP to the `management` IPSet on
    Proxmox (see [host firewall](../networking/customer-networks.md)), otherwise the panel can't call the
    Proxmox API on port 8006.
@@ -56,5 +61,8 @@ in the `panel-data` volume. For backups:
 `sudo docker compose cp panel:/app/data/backups /volume1/docker/pve-panel/backups`.
 
 **Ports:** 3000 and 3001 are normally free on UGOS. The optional Caddy/HTTPS
-profile needs ports 80 and 443; if UGOS or another app already uses them, keep
-the panel on 3000 behind your existing reverse proxy instead.
+setup uses both Compose files as shown in [Docker Compose](docker.md), needs
+ports 80 and 443 and does not publish port 3000 on the host; if
+UGOS or another app already uses 80/443, keep the panel on loopback 3000 behind
+your existing private reverse proxy and set `TRUSTED_PROXIES` to that proxy's
+address.

@@ -1,0 +1,49 @@
+# Use with the base file for HTTPS through Caddy without publishing the customer
+# panel's plain HTTP port on the host:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.caddy.yml --profile https up -d --build
+#
+# Caddy reaches the panel over the private proxy network and publishes 80/443 only.
+services:
+  panel:
+    environment:
+      # Only Caddy's fixed address can supply forwarded client details.
+      TRUSTED_PROXIES: ${PANEL_PROXY_CADDY_IP:-172.30.0.10}
+    ports: !override
+      - "127.0.0.1:3001:3001"
+    networks:
+      proxy:
+        ipv4_address: ${PANEL_PROXY_PANEL_IP:-172.30.0.20}
+
+  caddy:
+    image: caddy:2
+    profiles: ["https"]
+    restart: unless-stopped
+    depends_on:
+      panel:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      PANEL_DOMAIN: ${PANEL_DOMAIN:?set PANEL_DOMAIN in .env, e.g. panel.example.com}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      proxy:
+        ipv4_address: ${PANEL_PROXY_CADDY_IP:-172.30.0.10}
+
+networks:
+  # Override these addresses together if this subnet conflicts with another.
+  # Do not attach untrusted containers to this dedicated network.
+  proxy:
+    ipam:
+      config:
+        - subnet: ${PANEL_PROXY_SUBNET:-172.30.0.0/24}
+
+volumes:
+  caddy-data:
+  caddy-config:
