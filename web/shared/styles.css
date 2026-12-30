@@ -1027,7 +1027,7 @@ label { font-weight: 600; }
   font-size: 14px; font-weight: 500; box-shadow: 0 8px 24px rgb(15 23 32 / 0.18);
   animation: toast-in .2s ease-out;
 }
-.toast.error { background: var(--danger); color: #fff; }
+.toast.error { background: var(--danger); color: var(--signal-ink); }
 .toast.warn { background: var(--warn); color: #1d1406; }
 @keyframes toast-in { from { opacity: 0; transform: translateY(6px); } }
 
@@ -1047,7 +1047,7 @@ dialog p { margin: 0 0 20px; }
 dialog { border-color: transparent; border-radius: var(--r-xl); box-shadow: var(--shadow-pop); padding: 28px; }
 dialog::backdrop { background: color-mix(in srgb, #0b151b 42%, transparent); backdrop-filter: blur(3px); }
 .toast { background: var(--surface); color: var(--ink); border-radius: var(--r-lg); box-shadow: var(--shadow-pop); font-weight: 500; }
-.toast.error { background: var(--danger); color: #fff; }
+.toast.error { background: var(--danger); color: var(--signal-ink); }
 .toast.warn { background: var(--warn); color: #1d1406; }
 .create-form fieldset { padding: 20px 22px 22px; }
 .segmented button { white-space: nowrap; }
