@@ -57,7 +57,7 @@ export async function startMockPve({ port = 0 } = {}) {
     '/vms/150': ['VM.Audit', 'VM.GuestAgent.Unrestricted'],
     '/storage': ['Datastore.AllocateSpace', 'Datastore.Audit'],
     '/sdn': ['SDN.Audit', 'SDN.Allocate', 'SDN.Use'],
-    '/': ['Sys.Audit'],
+    '/': ['Sys.Audit'], '/nodes/pve1': ['Sys.Audit'],
   };
   // privileges on a path apply to everything below it ('/' only to itself here, like --propagate 0)
   // a VM inherits the rights of its pool (like Proxmox)
@@ -71,7 +71,7 @@ export async function startMockPve({ port = 0 } = {}) {
     }
     return out;
   };
-  const cluster = { firewall: { enable: 1 } };
+  const cluster = { firewall: { enable: 1 }, hostFirewall: { enable: 1 }, firewallService: { 'active-state': 'active', state: 'running' } };
   // ---- Simulated backup storage ("pbs" = Proxmox Backup Server, "local" = directory) ----
   // backups: volid -> { volid, storage, vmid, ctime, size, notes, protected, cfg, fwRules, fwOptions }
   const backups = new Map();
@@ -184,6 +184,8 @@ export async function startMockPve({ port = 0 } = {}) {
     if (p === '/version') return send(res, { version: '9.0.6', release: '9.0', repoid: 'mock' });
     if (p === '/access/permissions') { const path = u.searchParams.get('path') ?? '/'; return send(res, { [path]: effective(path) }); }
     if (p === '/cluster/firewall/options') { if (!('Sys.Audit' in effective('/'))) return send(res, null, 403, 'Permission check failed (/, Sys.Audit)'); return send(res, cluster.firewall); }
+    if (p === '/nodes/pve1/firewall/options') { if (!('Sys.Audit' in effective('/nodes/pve1'))) return send(res, null, 403); return send(res, cluster.hostFirewall); }
+    if (/^\/nodes\/pve1\/services\/(pve-firewall|proxmox-firewall)\/state$/.test(p)) { if (!('Sys.Audit' in effective('/nodes/pve1'))) return send(res, null, 403); return send(res, cluster.firewallService); }
     const sst = p.match(/^\/nodes\/[^/]+\/storage\/([^/]+)\/status$/);
     if (sst) { const st = storageStatus[decodeURIComponent(sst[1])]; return st ? send(res, { ...st, used: st.total - st.avail, enabled: 1 }) : send(res, null, 500, `storage '${sst[1]}' does not exist`); }
     if (p === '/__gw') return send(res, Object.fromEntries(gwFiles));
@@ -351,8 +353,17 @@ export async function startMockPve({ port = 0 } = {}) {
     if (rest === '/status/current') return send(res, { status: vm.status, cpus: vm.maxcpu, uptime: 600, mem: vm.maxmem/4, maxmem: vm.maxmem, agent: 0 });
     if (rest.startsWith('/firewall')) { const b = req.method==='GET'||req.method==='DELETE' ? Object.fromEntries(u.searchParams) : await body(req);
       vm.fwRules ??= [];
-      if (rest === '/firewall/rules' && req.method === 'POST') vm.fwRules.splice(Number(b.pos ?? vm.fwRules.length), 0, b);
-      if (rest === '/firewall/rules' && req.method === 'GET') return send(res, vm.fwRules.map((r, i) => ({ ...r, pos: i })));
+      vm.fwSets ??= {};
+      const set = rest.match(/^\/firewall\/ipset\/([^/]+)$/);
+      const rulePos = rest.match(/^\/firewall\/rules\/(\d+)$/);
+      if (rest === '/firewall/ipset' && req.method === 'GET') return send(res, Object.keys(vm.fwSets).map((name) => ({ name })));
+      if (rest === '/firewall/ipset' && req.method === 'POST') { vm.fwSets[b.name] = []; return send(res, null); }
+      if (set && req.method === 'GET') return vm.fwSets[set[1]] ? send(res, vm.fwSets[set[1]]) : send(res, null, 404);
+      if (set && req.method === 'POST') { if (!vm.fwSets[set[1]]) return send(res, null, 404); vm.fwSets[set[1]].push(b); return send(res, null); }
+      if (set && req.method === 'DELETE') { delete vm.fwSets[set[1]]; return send(res, null); }
+      if (rulePos && req.method === 'DELETE') { vm.fwRules.splice(Number(rulePos[1]), 1); return send(res, null); }
+      if (rest === '/firewall/rules' && req.method === 'POST') vm.fwRules.unshift(b);
+      if (rest === '/firewall/rules' && req.method === 'GET') return send(res, vm.fwRules.map((r, i) => ({ ...r, ipversion: (r.source ?? r.dest ?? '').includes(':') ? 6 : 4, pos: i })));
       if (rest === '/firewall/options' && req.method === 'PUT') vm.fwOptions = { ...(vm.fwOptions ?? {}), ...b };
       if (rest === '/firewall/options' && req.method === 'GET') return send(res, vm.fwOptions ?? {});
       if (req.method !== 'GET') log('FW', vmid, req.method, rest, JSON.stringify(b)); return send(res, req.method==='GET' ? [] : null); }
@@ -423,7 +434,9 @@ export async function startMockPve({ port = 0 } = {}) {
     if (rest === '/agent/exec-status') { const e = execs.get(String(u.searchParams.get('pid'))); return send(res, Date.now()-e.at > 500 ? { exited: 1, exitcode: e.code, 'out-data': e.out, 'err-data': e.err } : { exited: 0 }); }
     if (rest === '/rrddata') return send(res, Array.from({length:5},(_,i)=>({time:i,cpu:0.1*i,mem:1e9,maxmem:4e9,netin:100,netout:50})));
     if (rest === '/snapshot' && req.method === 'POST') { const b = await body(req); const v = vms.get(vmid);
-      return send(res, task('qmsnapshot', vmid, 800, () => { (v.snaps ??= []).push({ name: b.snapname, description: b.description ?? '', snaptime: Math.floor(Date.now() / 1000), vmstate: b.vmstate ? 1 : 0 }); })); }
+      return send(res, task('qmsnapshot', vmid, 800, () => { (v.snaps ??= []).push({ name: b.snapname, description: b.description ?? '', snaptime: Math.floor(Date.now() / 1000), vmstate: b.vmstate ? 1 : 0, cfg: { ...v.cfg } }); })); }
+    const snapConfig = rest.match(/^\/snapshot\/([^/]+)\/config$/);
+    if (snapConfig && req.method === 'GET') { const snap = (vm.snaps ?? []).find((x) => x.name === decodeURIComponent(snapConfig[1])); return snap ? send(res, snap.cfg) : send(res, null, 404); }
     const snapRollback = rest.match(/^\/snapshot\/([^/]+)\/rollback$/);
     if (snapRollback && req.method === 'POST') { const v = vms.get(vmid); const name = decodeURIComponent(snapRollback[1]);
       if (!(v.snaps ?? []).some((s) => s.name === name)) return send(res, null, 500, `snapshot '${name}' does not exist`);

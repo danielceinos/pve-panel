@@ -311,7 +311,7 @@ Add only what you use. The **Setup check** in the admin portal checks exactly th
 | Customer networks | `/sdn` (inherited by `/sdn/zones/<zone>`) | `SDN.Audit SDN.Allocate SDN.Use` |
 | WireGuard VPN | `/vms/<gateway VMID>` | `VM.Audit VM.GuestAgent.Unrestricted`¹ |
 | Backups | `/pool/customers`, `/storage/<backup storage>` | `VM.Backup VM.Config.HWType VM.Config.CDROM` · `Datastore.AllocateSpace Datastore.Audit` |
-| Setup check sees the datacenter firewall (optional) | `/` with `--propagate 0` | `Sys.Audit` |
+| Customer firewall checks | `/` and `/nodes/<node>`, each with `--propagate 0` | `Sys.Audit` (read-only) |
 
 ¹ Proxmox VE 8: `VM.Monitor` instead of `VM.GuestAgent.*`.
 
@@ -324,9 +324,10 @@ pveum acl modify /sdn --users panel@pve --roles PanelNetwork
 pveum role add PanelGateway --privs "VM.Audit VM.GuestAgent.Unrestricted"
 pveum acl modify /vms/150 --users panel@pve --roles PanelGateway
 
-# Optional, read-only: lets the setup check see the datacenter firewall
+# Required with CUSTOMER_NETWORKS=true: verify datacenter and host firewalls
 pveum role add PanelAudit --privs "Sys.Audit"
 pveum acl modify / --users panel@pve --roles PanelAudit --propagate 0
+pveum acl modify /nodes/<node> --users panel@pve --roles PanelAudit --propagate 0
 ```
 
 Full list with explanations: [Prepare Proxmox VE](https://sebastianflint.github.io/pve-panel/docs/installation/proxmox).
@@ -568,6 +569,25 @@ This applies to:
 
 PVE Panel can automatically create one private Proxmox SDN network for each customer.
 
+**Before upgrading:** customer-created servers need the managed network and firewall
+configuration below. Starts, restarts and restores fail closed if the checks cannot
+be completed. Existing servers are not silently moved or repaired. Stop them and
+have an administrator verify their NICs and firewall before restoring service.
+Server host auto-start must be off; the panel cannot enforce checks during a host
+reboot or an action performed directly in Proxmox. Check running guests separately.
+
+When `CUSTOMER_NETWORKS=false`, customer creation, reinstall and starts are disabled
+by default. Set `TRUST_EXTERNAL_NETWORKS=true` only when every template and
+customer-created guest has independently enforced isolation, including IPv6.
+This is a provider assertion, not a check by the panel.
+
+Manually assigned servers are never moved to a customer VNet or reconfigured.
+Their start, reboot, snapshot rollback and restore are blocked by default. Set
+`TRUST_ASSIGNED_NETWORKS=true` only after independently isolating **every**
+assigned server and all networks it can restore or roll back to, including IPv6.
+This applies whether customer networks are enabled or not. Audit assignments and
+reassignments before granting access. The panel cannot verify this assertion.
+
 Enable it with:
 
 ```env
@@ -610,7 +630,21 @@ Typical blocked ranges include:
 169.254.0.0/16
 ```
 
-This prevents customer workloads from using the Proxmox host as a route into internal networks.
+Each managed NIC must use the customer's VNet with the firewall enabled. The
+panel checks each interface's IP filter, ordered firewall rules, datacenter and
+host firewall settings and the host firewall service before starting. IPv6 and
+NDP are disabled by the managed firewall. IPv4 DHCP is allowed; customer and VPN
+ranges are always blocked across customers, even when the blocked list is changed.
+DNS exceptions never override those ranges. The panel replaces the guest firewall
+rules during provisioning and restore, so do not put custom rules there.
+
+These checks read configuration and service state; they do not prove that the
+kernel has applied every rule or monitor changes continuously. Administrators must
+maintain the host firewall, ensure it has applied its rules, avoid out-of-band
+network changes and monitor running guests. For independently isolated or public
+networks, use the trust settings above only after a separate network review.
+CUSTOMER_BLOCKED_NETS must also include every provider-internal IPv4 range not
+covered by its defaults.
 
 ### Required SDN permissions
 
@@ -646,7 +680,7 @@ The panel creates and maintains the necessary customer SDN objects when provisio
 
 > **Important**
 >
-> Customer isolation depends on the Proxmox datacenter firewall being enabled. Validate management access before enabling it remotely. Locked out? From the console: `pvesh set /cluster/firewall/options --enable 0`.
+> Customer isolation depends on the Proxmox datacenter firewall and host firewall service being enabled. Grant read-only Sys.Audit on / and each host as shown above. Validate management access before enabling the firewall remotely. Locked out? From the console: `pvesh set /cluster/firewall/options --enable 0`.
 
 ---
 

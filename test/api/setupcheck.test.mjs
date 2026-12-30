@@ -123,7 +123,7 @@ test('customer isolation: datacenter firewall, VM firewall, panel rules', async 
   r = await run();
   const iso = find(r, 'net:isolation');
   assert.equal(iso.status, 'error');
-  assert.match(iso.detail, new RegExp(`${vmid}: VM firewall off`));
+  assert.match(iso.detail, new RegExp(`${vmid}:.*firewall`));
   const dc = find(r, 'net:dcfw');
   assert.equal(dc.status, 'error');
   assert.match(dc.title, /NOT isolated/);
@@ -132,7 +132,7 @@ test('customer isolation: datacenter firewall, VM firewall, panel rules', async 
   // Without Sys.Audit on / the firewall can't be read: "not checked", with the optional grant
   stack.mock.perms['/'] = [];
   r = await run();
-  assert.equal(find(r, 'net:dcfw').status, 'skipped');
+  assert.equal(find(r, 'net:dcfw').status, 'error');
   assert.ok(find(r, 'net:dcfw').fix.commands.some((x) => x.includes('PanelAudit')));
   stack.mock.perms['/'] = ['Sys.Audit'];
   stack.mock.cluster.firewall.enable = 1;

@@ -7,6 +7,7 @@
 import { pve, waitTask, sleep } from './pve.js';
 import { config } from './config.js';
 import { agentExec } from './agent.js';
+import { verifyIsolation, requireNetworkMode } from './network.js';
 
 const SETUP_STATE_KEY = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Setup\\State';
 
@@ -204,6 +205,7 @@ export async function setupWindows({ path, node, hostname, adminUser, password, 
     if (r.code !== 0) throw new Error(`Renaming the computer failed: ${r.err.trim() || `exit code ${r.code}`}`);
 
     progress('Restarting');
+    if (requireNetworkMode()) await verifyIsolation(path, net);
     await waitTask(node, await pve.post(`${path}/status/reboot`));
     await waitForAgent(path, 10 * 60_000);
   }

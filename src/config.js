@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { isIP } from 'node:net';
 
 function required(key) {
   const value = process.env[key];
@@ -34,6 +35,8 @@ export const config = {
   // Private network per customer (Proxmox SDN simple zone with SNAT + DHCP)
   network: {
     enabled: process.env.CUSTOMER_NETWORKS === 'true',
+    trustExternal: process.env.TRUST_EXTERNAL_NETWORKS === 'true',
+    trustAssigned: process.env.TRUST_ASSIGNED_NETWORKS === 'true',
     zone: process.env.SDN_ZONE || 'panel',
     prefix: process.env.CUSTOMER_NET_PREFIX || '10.100', // customers get <prefix>.<n>.0/24
     dns: process.env.CUSTOMER_NET_DNS || '1.1.1.1',
@@ -100,19 +103,24 @@ export const config = {
 if (!/^[a-z][a-z0-9]{0,7}$/.test(config.network.zone)) {
   throw new Error('SDN_ZONE must be 1-8 lowercase letters/digits, starting with a letter');
 }
-if (!/^\d{1,3}\.\d{1,3}$/.test(config.network.prefix)) {
+if (!/^\d{1,3}\.\d{1,3}$/.test(config.network.prefix) || isIP(`${config.network.prefix}.0.0`) !== 4) {
   throw new Error('CUSTOMER_NET_PREFIX must look like 10.100 (the first two octets)');
+}
+
+if (isIP(config.network.dns) !== 4) throw new Error('CUSTOMER_NET_DNS must be an IPv4 address');
+if (!/^\d{1,3}\.\d{1,3}$/.test(config.vpn.prefix) || isIP(`${config.vpn.prefix}.0.0`) !== 4) {
+  throw new Error('VPN_NET_PREFIX must look like 10.101');
 }
 
 if (config.vpn.enabled) {
   if (!config.network.enabled) throw new Error('VPN_ENABLED needs CUSTOMER_NETWORKS=true');
   if (!config.vpn.gatewayVmid) throw new Error('VPN_ENABLED needs VPN_GATEWAY_VMID (the VMID of the gateway VM)');
   if (!/^[^\s:]+:\d+$/.test(config.vpn.endpoint)) throw new Error('VPN_ENDPOINT must look like vpn.example.com:51820');
-  if (!/^\d{1,3}\.\d{1,3}$/.test(config.vpn.prefix)) throw new Error('VPN_NET_PREFIX must look like 10.101');
 }
 
 for (const cidr of config.network.blockedNets) {
-  if (!/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/.test(cidr)) {
+  const [address, bits, extra] = cidr.split('/');
+  if (extra !== undefined || isIP(address) !== 4 || !/^\d{1,2}$/.test(bits ?? '') || Number(bits) > 32) {
     throw new Error(`CUSTOMER_BLOCKED_NETS: "${cidr}" is not an IPv4 CIDR like 192.168.0.0/16`);
   }
 }

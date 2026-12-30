@@ -7,7 +7,7 @@ import {
 import {
   limitsOf, usageOf, offeredTemplates, createServer, deleteServer, reinstallServer, resizeServer,
 } from '../provision.js';
-import { networkOf } from '../network.js';
+import { networkOf, checkGuestNetwork, requireNetworkMode } from '../network.js';
 import { vpnInfoFor } from '../vpn.js';
 import { tailscaleStatus, connectTailscale, disconnectTailscale } from '../tailscale.js';
 import { versionInfo } from '../version.js';
@@ -481,6 +481,7 @@ export default async function vmRoutes(app) {
     if (row.expired_at && ['start', 'reboot'].includes(action)) {
       return reply.code(403).send({ error: 'This server has expired. Extend it to use it again.' });
     }
+    if (['start', 'reboot'].includes(action)) await checkGuestNetwork(path, row);
     const upid = await pve.post(`${path}/status/${action}`);
     return recordTask(req, guest, upid, `power_${action}`);
   });
@@ -564,8 +565,16 @@ export default async function vmRoutes(app) {
   });
 
   app.post('/api/vms/:vmid/snapshots/:name/rollback', async (req, reply) => {
-    const { guest, path } = await ownedGuest(req);
+    const { row, guest, path } = await ownedGuest(req);
     if (!SNAPSHOT_NAME.test(req.params.name)) return reply.code(400).send({ error: 'Invalid snapshot name' });
+    if (requireNetworkMode(row)) {
+      // A RAM snapshot can start immediately, regardless of the start option.
+      const saved = await pve.get(`${path}/snapshot/${req.params.name}/config`);
+      if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
+        return reply.code(409).send({ error: 'Snapshot network configuration is unavailable. Contact your provider.' });
+      }
+      await checkGuestNetwork(path, row, saved);
+    }
     const upid = await pve.post(`${path}/snapshot/${req.params.name}/rollback`);
     return recordTask(req, guest, upid, 'snapshot_rollback');
   });

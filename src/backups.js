@@ -14,7 +14,7 @@
 import { db, audit } from './db.js';
 import { config } from './config.js';
 import { pve, clusterGuests, guestPath, waitTask, invalidateGuestCache, PveError } from './pve.js';
-import { networkOf, ensureIsolation } from './network.js';
+import { networkOf, ensureIsolation, checkGuestNetwork, requireNetworkMode } from './network.js';
 import { limitsOf, usageOf, diskTotalGb } from './provision.js';
 import { activeRun as activeWindowsUpdate } from './winupdate.js';
 
@@ -464,16 +464,17 @@ async function runJob(id, { resume = false } = {}) {
     await waitTask(guest.node, job.upid, TASK_TIMEOUT);
     invalidateGuestCache();
 
-    // The backup may be older than today's isolation rules: put them back
-    const net = config.network.enabled ? networkOf(job.user_id) : null;
-    if (net) {
-      const cfg = await pve.get(`${path}/config`);
-      const inNet = Object.entries(cfg).some(([k, v]) => /^net\d+$/.test(k) && new RegExp(`bridge=${net.vnet}(,|$)`).test(String(v)));
-      if (inNet) {
-        setJob(id, { step: 'Securing the network' });
-        await ensureIsolation(path, net);
-      }
+    // A restore may replace every NIC and firewall rule. Never silently move a
+    // guest to another network; leave it stopped if its saved network is unsafe.
+    const row = db.prepare('SELECT * FROM vms WHERE vmid = ? AND user_id = ?').get(job.vmid, job.user_id);
+    if (!row) throw new Error('Server assignment changed during restore');
+    if (requireNetworkMode(row)) {
+      const net = networkOf(row.user_id);
+      if (!net) throw new Error('The customer has no private network');
+      setJob(id, { step: 'Securing the network' });
+      await ensureIsolation(path, net);
     }
+    if (opt.start) await checkGuestNetwork(path, row);
     if (opt.start) {
       setJob(id, { step: 'Starting the server' });
       await waitTask(guest.node, await pve.post(`${path}/status/start`), 600_000);

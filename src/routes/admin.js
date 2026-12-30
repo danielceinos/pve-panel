@@ -21,7 +21,7 @@ import { sendInvitation, unusablePassword, inviteState } from '../invite.js';
 import { usageOf } from '../provision.js';
 import { backupSettings, saveBackupSettings, backupStorages } from '../backups.js';
 import { containerImages, containerStorages, forgetImageCache } from '../containers.js';
-import { networkOf, allNetworks } from '../network.js';
+import { networkOf, allNetworks, checkGuestNetwork } from '../network.js';
 import { adminOverview, removeDevice, syncGateway } from '../vpn.js';
 import { config } from '../config.js';
 
@@ -469,6 +469,7 @@ export default async function adminRoutes(app) {
       return reply.code(400).send({ error: `Unsupported action "${action}"` });
     }
     if (row.state !== 'ready') return reply.code(409).send({ error: 'Wait until the current operation has finished' });
+    if (['start', 'reboot'].includes(action)) await checkGuestNetwork(guestPath(guest), row);
     const upid = await pve.post(`${guestPath(guest)}/status/${action}`);
     invalidateGuestCache();
     audit(req, guest.vmid, `admin_power_${action}`);
