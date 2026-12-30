@@ -7,7 +7,7 @@ fs.mkdirSync(path.dirname(path.resolve(config.dbPath)), { recursive: true });
 
 // Node's built-in SQLite: no native build step needed on any platform.
 export const db = new DatabaseSync(config.dbPath);
-db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+db.exec('PRAGMA busy_timeout = 10000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
 
 function usersTableSql(name, { ifNotExists = true } = {}) {
   return `CREATE TABLE ${ifNotExists ? 'IF NOT EXISTS ' : ''}${name} (
@@ -50,7 +50,16 @@ const quoteIdent = (name) => `"${String(name).replaceAll('"', '""')}"`;
 // named in audit_log, backups and other historic rows, so those ids must never
 // be handed out again.
 function maxKnownUserId() {
-  let max = Number(db.prepare('SELECT COALESCE(MAX(id), 0) AS maxId FROM users').get().maxId);
+  const maxId = (sql) => {
+    const statement = db.prepare(sql);
+    statement.setReadBigInts(true);
+    return statement.get().maxId ?? 0n;
+  };
+  let max = maxId('SELECT COALESCE(MAX(id), 0) AS maxId FROM users');
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'").get()) {
+    const seq = maxId("SELECT MAX(seq) AS maxId FROM sqlite_sequence WHERE name = 'users'");
+    if (seq > max) max = seq;
+  }
   const tables = db.prepare(
     "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
   ).all();
@@ -59,8 +68,8 @@ function maxKnownUserId() {
     const quoted = quoteIdent(name);
     const hasUserId = db.prepare(`PRAGMA table_info(${quoted})`).all().some((c) => c.name === 'user_id');
     if (!hasUserId) continue;
-    const value = Number(db.prepare(`SELECT MAX(user_id) AS maxId FROM ${quoted}`).get()?.maxId ?? 0);
-    if (Number.isFinite(value) && value > max) max = value;
+    const value = maxId(`SELECT MAX(user_id) AS maxId FROM ${quoted} WHERE typeof(user_id) = 'integer'`);
+    if (value > max) max = value;
   }
   return max;
 }
@@ -69,32 +78,49 @@ function maxKnownUserId() {
 // that account is deleted. Rebuild the table as AUTOINCREMENT, keeping every
 // row, column, index and trigger, and move the sequence past every historic id.
 function migrateUsersIdentity() {
-  const table = db.prepare(
-    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'"
-  ).get();
-  if (!table || /\bAUTOINCREMENT\b/i.test(table.sql)) return;
-
-  const oldColumns = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
-  const indexes = db.prepare(
-    "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'users' AND sql IS NOT NULL"
-  ).all().map((r) => r.sql);
-  const triggers = db.prepare(
-    "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'users' AND sql IS NOT NULL"
-  ).all().map((r) => r.sql);
-  const highWater = maxKnownUserId();
-
-  db.exec('PRAGMA foreign_keys = OFF;');
+  // Keep views and other tables referring to "users" valid during the swap.
+  db.exec('PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;');
   try {
     db.exec('BEGIN IMMEDIATE;');
     try {
-      db.exec(`DROP TABLE IF EXISTS users_new; ${usersTableSql('users_new', { ifNotExists: false })};`);
-      const newColumns = new Set(db.prepare('PRAGMA table_info(users_new)').all().map((c) => c.name));
-      const columns = oldColumns.filter((c) => newColumns.has(c)).map(quoteIdent).join(', ');
+      // Take the schema and high-water snapshot only after acquiring the write
+      // lock. Another process may have migrated and allocated ids while we waited.
+      const { sql } = db.prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'"
+      ).get();
+      const tablePrefix = /^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:users|"users"|`users`|\[users\])(?=\s*\()/i;
+      const primaryKey = /(\(\s*(?:id|"id"|`id`|\[id\])\s+INTEGER\s+PRIMARY\s+KEY)(\s+AUTOINCREMENT)?(?=\s*[,\)])/i;
+      const key = sql.match(primaryKey);
+      if (!tablePrefix.test(sql) || !key) {
+        throw new Error('Cannot migrate users: unsupported table schema');
+      }
+      if (key[2]) {
+        db.exec('COMMIT;');
+        return;
+      }
+
+      const oldColumns = db.prepare('PRAGMA table_xinfo(users)').all()
+        .filter((c) => c.hidden === 0).map((c) => c.name);
+      const indexes = db.prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'users' AND sql IS NOT NULL"
+      ).all().map((r) => r.sql);
+      const triggers = db.prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'users' AND sql IS NOT NULL"
+      ).all().map((r) => r.sql);
+      const highWater = maxKnownUserId();
+
+      // Preserve the original definitions, including columns unknown to this
+      // version, constraints and generated columns. Refuse an unexpected
+      // schema rather than rebuilding it incompletely.
+      const newSql = sql.replace(tablePrefix, 'CREATE TABLE users_new')
+        .replace(primaryKey, '$1 AUTOINCREMENT');
+      db.exec(newSql);
+      const columns = oldColumns.map(quoteIdent).join(', ');
       db.exec(`INSERT INTO users_new (${columns}) SELECT ${columns} FROM users;`);
       db.exec('DROP TABLE users; ALTER TABLE users_new RENAME TO users;');
       for (const sql of indexes) db.exec(sql);
       for (const sql of triggers) db.exec(sql);
-      if (highWater > 0) {
+      if (highWater > 0n) {
         db.exec("DELETE FROM sqlite_sequence WHERE name IN ('users', 'users_new')");
         db.prepare("INSERT INTO sqlite_sequence (name, seq) VALUES ('users', ?)").run(highWater);
       }
@@ -104,7 +130,7 @@ function migrateUsersIdentity() {
       throw err;
     }
   } finally {
-    db.exec('PRAGMA foreign_keys = ON;');
+    db.exec('PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;');
   }
 }
 
@@ -146,7 +172,14 @@ migrateUsersIdentity();
 // ---- Migrations for existing databases -----------------------------------
 function addColumn(table, column, definition) {
   const columns = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
-  if (!columns.includes(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  if (columns.includes(column)) return;
+  try {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  } catch (err) {
+    // Another starting process may have added the same column after our check.
+    if (!/duplicate column name/i.test(err.message)
+      || !db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column)) throw err;
+  }
 }
 
 // Self-service server creation (off unless an admin enables it per customer)
