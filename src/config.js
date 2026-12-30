@@ -1,8 +1,21 @@
 import 'dotenv/config';
+import { weakJwtSecretReason } from './jwt-secret.js';
 
 function required(key) {
   const value = process.env[key];
   if (!value) throw new Error(`Missing required environment variable ${key} (see example.env)`);
+  return value;
+}
+
+function signingSecret() {
+  const value = required('JWT_SECRET');
+  const weak = weakJwtSecretReason(value);
+  if (weak) {
+    throw new Error(`JWT_SECRET is too weak (${weak}). Set a long random value, e.g. run: `
+      + 'openssl rand -base64 48 (the panel never generates or replaces it for you). '
+      + 'Changing it signs everyone out and makes stored two-factor and SMTP secrets unreadable; '
+      + 'set them up again afterwards.');
+  }
   return value;
 }
 
@@ -19,7 +32,7 @@ export const config = {
   // Admin interface: separate server, local-only by default
   adminPort: Number(process.env.ADMIN_PORT || 3001),
   adminHost: process.env.ADMIN_HOST || '127.0.0.1',
-  jwtSecret: required('JWT_SECRET'),
+  jwtSecret: signingSecret(),
   cookieSecure: process.env.COOKIE_SECURE !== 'false',
   dbPath: process.env.DB_PATH || './data/panel.db',
   pve: {

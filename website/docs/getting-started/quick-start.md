@@ -18,13 +18,15 @@ curl -LO https://raw.githubusercontent.com/sebastianflint/pve-panel/main/deploy/
 curl -L -o .env https://raw.githubusercontent.com/sebastianflint/pve-panel/main/example.env
 ```
 
-Edit `.env` and set at least:
+Generate the signing secret with `openssl rand -base64 48`, then edit `.env`
+and set at least:
 
 ```ini
 PVE_URL=https://pve.example.com:8006
 PVE_TOKEN_ID=panel@pve!panel
 PVE_TOKEN_SECRET=your-token-secret
-JWT_SECRET=replace-with-a-long-random-secret
+# Paste the output of: openssl rand -base64 48
+JWT_SECRET=
 
 # first administrator, created on the first start
 INITIAL_ADMIN_EMAIL=admin@example.com

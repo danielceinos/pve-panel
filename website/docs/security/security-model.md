@@ -11,7 +11,11 @@ sidebar_position: 1
 - **Console:** console sessions are single-use, expire after 30 seconds, and are
   bound to the user who created them.
 - **Sessions:** httpOnly, `SameSite=Strict` JWT cookie; the user is re-read from the
-  database on every request so deleted accounts lose access immediately.
+  database on every request so deleted accounts lose access immediately. The panel
+  refuses to start with an empty, short or placeholder `JWT_SECRET`; it never
+  generates or replaces the secret itself. The same secret derives the admin session
+  key and the encryption keys for stored 2FA and SMTP secrets, so changing it signs
+  everyone out and makes those stored secrets unreadable.
 - **MCP tokens:** personal bearer tokens for `/mcp` are random 256-bit values. Only their
   SHA-256 hash is stored, the secret is shown once, and revocation takes effect on the
   next request. Creating one needs a recent sign-in or the password. Each tool call acts

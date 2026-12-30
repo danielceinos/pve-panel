@@ -24,7 +24,7 @@ offered, SDN only with `CUSTOMER_NETWORKS=true`, the gateway only with `VPN_ENAB
 | **Customer networks** | The SDN zone exists with DHCP, every customer VNet exists, no SDN changes are waiting to be applied, the **datacenter firewall is on**, and every customer-created server is isolated (network card firewall flag, VM firewall on, panel rules present). |
 | **Remote access** | The WireGuard gateway answers through the guest agent, and `VPN_ENDPOINT` resolves. |
 | **Email** | Email is set up where features rely on it (e.g. expiring servers are never deleted without a warning email). |
-| **Security** | `JWT_SECRET` is strong, cookies are https-only, the admin interface isn't reachable from the internet, administrators can't sign in with a password alone, `INITIAL_ADMIN_PASSWORD` was removed, passkeys can work on `PANEL_PUBLIC_URL`. |
+| **Security** | `JWT_SECRET` is strong (weak values also stop the panel at startup), cookies are https-only, the admin interface isn't reachable from the internet, administrators can't sign in with a password alone, `INITIAL_ADMIN_PASSWORD` was removed, passkeys can work on `PANEL_PUBLIC_URL`. |
 | **Updates and backups** | A newer release is available; how old the newest `npm run db:backup` is. |
 
 Each result is one of:

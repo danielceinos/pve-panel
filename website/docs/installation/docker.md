@@ -9,7 +9,8 @@ It runs as an unprivileged user, has a health check, and stops cleanly within
 milliseconds on `docker stop`.
 
 ```bash
-cp example.env .env            # fill in PVE_*, JWT_SECRET, … as usual
+cp example.env .env            # fill in PVE_* and JWT_SECRET, etc.
+# Generate JWT_SECRET with: openssl rand -base64 48
 docker compose up -d --build
 
 # first administrator (and all other helper commands) inside the container
