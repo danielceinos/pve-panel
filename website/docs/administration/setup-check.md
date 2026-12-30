@@ -7,8 +7,10 @@ The **Setup check** tab in the admin interface checks whether Proxmox and the pa
 are prepared the way your enabled features need it. Every finding explains what is
 wrong and how to fix it — usually with the exact command to run on a Proxmox node.
 
-It is the quickest way to answer "why does creating a server fail?" or "are my
-customers really isolated?" — and worth running after every change in Proxmox.
+It can help diagnose configuration problems and is worth running after changes.
+It cannot establish that customers are isolated or that all permissions are
+correct. Follow the [production checklist](../security/production-hardening.md)
+and verify the deployment independently.
 
 ## What it checks
 
@@ -21,18 +23,18 @@ offered, SDN only with `CUSTOMER_NETWORKS=true`, the gateway only with `VPN_ENAB
 | **Permissions of the API token** | The token's effective rights on the customer pool, every offered template, the storage new disks go to, `/sdn` and the SDN zone, and the VPN gateway VM. Uses the right privilege names for Proxmox VE 8 (`VM.Monitor`) and 9 (`VM.GuestAgent.*`). Also warns when the panel uses a `root@pam` token or one with administrator rights on the whole datacenter. |
 | **Customer servers** | Every assigned server still exists in Proxmox and sits in the pool (`PVE_POOL`). |
 | **Templates** | Every offered template is still a template, has the guest agent enabled, has a cloud-init drive (Linux), and its target storage is active with enough free space. |
-| **Customer networks** | The SDN zone exists with DHCP, every customer VNet exists, no SDN changes are waiting to be applied, the **datacenter firewall is on**, and every customer-created server is isolated (network card firewall flag, VM firewall on, panel rules present). |
+| **Customer networks** | Some SDN, firewall and customer-created server settings, including network card firewall flags and panel rule presence. This does not prove isolation. |
 | **Remote access** | The WireGuard gateway answers through the guest agent, and `VPN_ENDPOINT` resolves. |
 | **Email** | Email is set up where features rely on it (e.g. expiring servers are never deleted without a warning email). |
-| **Security** | `JWT_SECRET` is strong, cookies are https-only, the admin interface isn't reachable from the internet, administrators can't sign in with a password alone, `INITIAL_ADMIN_PASSWORD` was removed, passkeys can work on `PANEL_PUBLIC_URL`. |
+| **Security** | Heuristics for `JWT_SECRET`, cookies, admin bind/request address, administrator sign-in, `INITIAL_ADMIN_PASSWORD` and passkey URL. These checks do not prove admin network isolation or sign-in security. |
 | **Updates and backups** | A newer release is available; how old the newest `npm run db:backup` is. |
 
 Each result is one of:
 
 | Mark | Meaning |
 |---|---|
-| ✓ OK | set up correctly |
-| ✕ Error | something doesn't work, or customers aren't protected |
+| ✓ OK | this check found no problem; other checks may still be needed |
+| ✕ Error | a problem was found |
 | ! Warning | works, but is risky or will fail in some cases |
 | *i* Note | for your information (e.g. "WireGuard VPN is off") |
 | – Not checked | the panel can't see this part; the result says which (read-only) right would let it |
@@ -42,11 +44,12 @@ Each result is one of:
 The setup check never changes anything. It only reads from the Proxmox API, plus
 `wg show` on the VPN gateway. The commands under **How to fix** are for you to run.
 
-## The datacenter firewall needs one optional right
+## Reading the datacenter firewall
 
 Customer isolation only works while the **datacenter firewall** is on. Reading that
-setting needs `Sys.Audit` on `/`, which the panel doesn't otherwise need, so by
-default this check shows *Not checked*. To let it see the firewall, give the panel
+setting needs `Sys.Audit` on `/`, so without it this check shows *Not checked*.
+Some networking features may also require this permission. To let the panel see
+the firewall, give it
 this read-only right (not inherited by anything below `/`):
 
 ```bash

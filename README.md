@@ -269,13 +269,24 @@ pveum user token add panel@pve panel --privsep 0
 
 Store the generated token secret securely.
 
+> With `--privsep 0` the token inherits the user's rights. If you use
+> `--privsep 1`, Proxmox computes the token's effective permissions as the
+> intersection of the user's and the token's ACLs: grant each role to the user
+> (or group) and also to the token with `--tokens 'panel@pve!panel'`. Check
+> both with `pveum user permissions` and `pveum user token permissions`.
+
+Do not use `root@pam` or a broad administrator role. Add only the rights for
+the features you enable. Use the **Setup check** as a starting point and review
+effective permissions and inherited ACLs independently.
+
 Add customer-managed systems to the dedicated pool:
 
 ```bash
 pveum pool modify customers --vms 101,102
 ```
 
-Systems outside the configured customer pool remain outside the panel's effective permission scope.
+Systems outside the configured customer pool remain outside the panel's scope
+only if no other direct or inherited ACL grants access to them.
 
 ### Additional permissions for self-service provisioning
 
@@ -283,30 +294,38 @@ Only add these permissions when customers should be allowed to create servers:
 
 ```bash
 pveum role modify PanelCustomer --append 1 \
-  --privs "VM.Allocate VM.Clone VM.Config.CPU VM.Config.Memory VM.Config.Disk VM.Config.Cloudinit VM.Config.Options VM.Config.Network Datastore.AllocateSpace Datastore.Audit"
+  --privs "VM.Allocate VM.Clone VM.Config.CPU VM.Config.Memory VM.Config.Disk VM.Config.Cloudinit VM.Config.Options VM.Config.Network"
 
-pveum role modify PanelCustomer --append 1 \
-  --privs "VM.GuestAgent.Unrestricted"
-
+# Templates need only read and clone rights, not the customer role
+pveum role add PanelTemplate --privs "VM.Audit VM.Clone"
 pveum pool add templates
 pveum pool modify templates --vms 9000,9001
-pveum acl modify /pool/templates --users panel@pve --roles PanelCustomer
+pveum acl modify /pool/templates --users panel@pve --roles PanelTemplate
 
-pveum acl modify /storage/VMStorage \
-  --users panel@pve --roles PanelCustomer
+# Disk storage needs only datastore rights
+pveum role add PanelStorage --privs "Datastore.AllocateSpace Datastore.Audit"
+pveum acl modify /storage/VMStorage --users panel@pve --roles PanelStorage
 ```
 
 Newly provisioned servers are automatically added to the pool defined by `PVE_POOL`.
+A restore also creates the server's disks again, so `PanelStorage` needs
+`Datastore.AllocateSpace` on the storage the server's disks are on.
+Only grant `VM.GuestAgent.Unrestricted` if enabled features need guest commands.
 
 ### Rights per feature
 
-Add only what you use. The **Setup check** in the admin portal checks exactly these and shows the command for anything missing.
+Add only what you use. The **Setup check** reports some missing rights; it
+cannot prove the full permission set is correct. Some features may need extra
+read/config rights (for example `VM.Config.Options`, SDN or firewall read)
+depending on your Proxmox version and panel features.
 
-| Feature | Path | Privileges |
+| Feature | Path | Role / privileges |
 |---|---|---|
-| Basics | `/pool/customers` | `VM.Audit VM.PowerMgmt VM.Console VM.Snapshot VM.Snapshot.Rollback VM.GuestAgent.Audit`¹ |
-| Customers create servers | `/pool/customers`, `/pool/templates`, `/storage/<disk storage>` | see above |
-| Containers from images (LXC) | `/storage/<image storage>` (e.g. `/storage/local`) | `Datastore.Audit` |
+| Basics | `/pool/customers` | PanelCustomer: `VM.Audit VM.PowerMgmt VM.Console VM.Snapshot VM.Snapshot.Rollback VM.GuestAgent.Audit`¹ |
+| Customers create servers | `/pool/customers` | PanelCustomer: `VM.Allocate VM.Clone VM.Config.CPU VM.Config.Memory VM.Config.Disk VM.Config.Cloudinit VM.Config.Options VM.Config.Network` |
+| Templates | `/pool/templates` | PanelTemplate: `VM.Audit VM.Clone` |
+| Disk storage for new servers | `/storage/<disk storage>` | PanelStorage: `Datastore.AllocateSpace Datastore.Audit` |
+| Containers from images (LXC) | `/storage/<image storage>` (e.g. `/storage/local`) | PanelImages: `Datastore.Audit` |
 | Windows templates, Tailscale, Windows updates | `/pool/customers` | `VM.GuestAgent.Unrestricted`¹ |
 | Customer networks | `/sdn` (inherited by `/sdn/zones/<zone>`) | `SDN.Audit SDN.Allocate SDN.Use` |
 | WireGuard VPN | `/vms/<gateway VMID>` | `VM.Audit VM.GuestAgent.Unrestricted`¹ |
@@ -429,13 +448,16 @@ For a server or NAS deployment, use one of:
 | `deploy/docker-compose.yml` | Docker Compose, UGREEN Docker app (reads `.env`) |
 | `deploy/docker-compose.portainer.yml` | Portainer stacks (reads the stack's variables) |
 
-The image defaults to `ghcr.io/sebastianflint/pve-panel:latest`. To pin a release:
+The image defaults to `ghcr.io/sebastianflint/pve-panel:latest`. For production,
+pin an exact release tag (or an image digest):
 
 ```env
-PANEL_IMAGE=ghcr.io/sebastianflint/pve-panel:1.1
+PANEL_IMAGE=ghcr.io/sebastianflint/pve-panel@sha256:<reviewed-image-digest>
 ```
 
-Then deploy:
+Replace the placeholder with the digest of a reviewed release containing the
+required fixes. Do not deploy the known-vulnerable 1.17.0 release. Tags can
+move. Keep the previous pinned image for rollback. Then deploy:
 
 ```bash
 docker compose up -d
@@ -708,7 +730,6 @@ PVE Panel supports OpenID Connect for both the customer and administrator portal
 
 Designed for standards-compliant providers such as:
 
-- Microsoft Entra ID
 - Keycloak
 - Authentik
 - Google Workspace
@@ -747,7 +768,11 @@ http://localhost:3001/api/auth/oidc/callback
 
 Only the panel needs to reach the provider (outbound HTTPS); the provider never connects to the panel.
 
-> **Microsoft Entra ID** doesn't send `email_verified`: set `OIDC_REQUIRE_VERIFIED_EMAIL=false` together with `OIDC_ALLOWED_DOMAINS`. Provider notes are in the [documentation](https://sebastianflint.github.io/pve-panel/docs/security/single-sign-on).
+> **Microsoft Entra ID** may not send `email_verified`. Do not disable
+> `OIDC_REQUIRE_VERIFIED_EMAIL` to work around this: initial account linking
+> uses email, and a domain allowlist does not prove that an identity owns a
+> mutable email address. Use local sign-in with 2FA or a provider that sends a
+> verified email claim. See [single sign-on](https://sebastianflint.github.io/pve-panel/docs/security/single-sign-on).
 
 Once SSO is validated, local password login can optionally be disabled independently for each portal.
 
@@ -800,9 +825,10 @@ Daily/weekly ─┴─ queue ─ vzdump ─ PBS ─┤
 - **Back up now**, **automatic daily/weekly backups** with rotation, **restore**, **delete**
 - **Browse files** in a backup and download them — straight from the browser (needs PBS)
 - limits per server (default and per customer); restores are checked against the customer's plan
-- **privacy:** customers only see backups made since the server became theirs — a reused VM ID never shows someone else's backups
+- backup access must be checked after reassignment and VM ID reuse; keep backups of uncertain ownership available only to administrators
 - your own Proxmox backup jobs are shown as *By your provider* (restorable, not deletable)
 - the panel uses the Proxmox API only; it never holds PBS credentials
+- for production, keep independent copies of customer backups (retention/immutability, offsite) and consider **Keep backups of deleted servers**; the default removes panel-made backups with the server. The panel database needs its own separate backup (see [Production hardening](https://sebastianflint.github.io/pve-panel/docs/security/production-hardening))
 
 Switch it on under **Settings → Backups** after adding the rights:
 
@@ -1057,6 +1083,24 @@ Key controls include:
 - Proxmox API token kept server-side
 - No secrets in the container image
 
+### Production hardening
+
+Before giving customers access, follow the
+[production hardening checklist](https://sebastianflint.github.io/pve-panel/docs/security/production-hardening).
+In short:
+
+- Keep the admin portal on localhost, an SSH tunnel or a private VPN, isolated
+  from customers and from shared Docker networks.
+- Use a dedicated Proxmox user and token with least privilege: no `root@pam`,
+  no broad admin role, separate template/storage roles, and independently
+  reviewed effective permissions.
+- Require 2FA for administrator password sign-in, or tested SSO with MFA;
+  remove `INITIAL_ADMIN_PASSWORD`.
+- Keep independent, retained/immutable backups of both customer VMs and the
+  panel database, and store `JWT_SECRET` and other recovery secrets separately.
+  Test restores regularly.
+- Pin the deployed container image to an exact release, and update on purpose.
+
 ### TLS to Proxmox
 
 For production deployments, use a trusted Proxmox certificate or provide the Proxmox CA:
@@ -1096,6 +1140,13 @@ http://localhost:3001
 ```
 
 If the admin interface is exposed on another interface, protect it with network-level access controls.
+
+In Docker, the admin server listens on all interfaces inside the container.
+Publish port `3001` only on `127.0.0.1` (or a private VPN address) of the host,
+and keep the panel on a dedicated Docker network, not a shared network with
+untrusted containers. Customers and customer servers must not be able to reach
+the admin port, the Docker host's services, or the Proxmox management network.
+See [Production hardening](https://sebastianflint.github.io/pve-panel/docs/security/production-hardening).
 
 ---
 
@@ -1144,6 +1195,13 @@ Copy backups from the container:
 ```bash
 docker compose cp panel:/app/data/backups ./backups
 ```
+
+Keep an independent copy off the panel host (retention, immutable/object-locked
+or write-once storage) and store the matching `JWT_SECRET` separately in a
+secure secret store. A database backup cannot decrypt stored 2FA/SMTP secrets
+without it. Test a restore on a separate instance regularly. Customer VM backups
+in Proxmox/PBS are separate: keep an independent copy and restore test for
+those too. Full checklist: [Production hardening](https://sebastianflint.github.io/pve-panel/docs/security/production-hardening).
 
 ---
 
@@ -1418,21 +1476,28 @@ If provisioning fails, the customer receives a visible failure state instead of 
 
 ## 🧪 Recommended validation
 
-Before giving users access, validate the deployment with at least two test customers.
+Before giving users access, validate the deployment on a real Proxmox cluster
+with at least two disposable test customers and test servers. Do not run
+destructive checks on live customer systems. Full acceptance checklist:
+[Production hardening](https://sebastianflint.github.io/pve-panel/docs/security/production-hardening).
 
 Confirm that:
 
-- Customer A cannot see Customer B's servers
-- Customer A cannot access Customer B's network
-- Customer workloads cannot access internal management networks
+- Customer A cannot see or control Customer B's servers
+- Reassigning a test server from A to B removes A's access and gives B access
+- Customer A cannot access Customer B's network or B's servers
+- Customer workloads cannot access internal management networks or the panel host's admin port
 - Public internet access works where intended
 - Browser consoles are customer-bound
 - VPN devices can reach only their assigned customer network
-- Admin port `3001` is not publicly reachable
+- Backups respect ownership/reassignment privacy, restore correctly, and keep isolation
+- Independent backup copies exist and a test restore works; panel database backup + `JWT_SECRET` restore separately
+- Admin port `3001` is not publicly reachable, and admin sign-in requires a strong factor
 - OIDC and 2FA behave as expected
-- Proxmox API permissions are limited to the intended resources
+- Proxmox API permissions are limited to the intended resources, with no root/broad-admin warning
 
-The **Setup check** in the admin portal covers the Proxmox side of this list automatically.
+The **Setup check** helps identify configuration problems, but does not prove
+permissions or isolation. Verify every applicable acceptance criterion yourself.
 
 ---
 
