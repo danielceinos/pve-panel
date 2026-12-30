@@ -10,6 +10,7 @@ const ownedByUser = db.prepare('SELECT * FROM vms WHERE vmid = ? AND user_id = ?
 // consumed by the first websocket connection that presents its id.
 const sessions = new Map();
 const SESSION_TTL_MS = 30_000;
+const MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
 
 setInterval(() => {
   const now = Date.now();
@@ -43,7 +44,7 @@ export default async function consoleRoutes(app) {
     audit(req, vmid, 'console_open');
 
     // noVNC uses the Proxmox ticket as the VNC password.
-    return { session: id, password: vnc.ticket, name: guest.name };
+    return reply.header('Cache-Control', 'no-store').send({ session: id, password: vnc.ticket, name: guest.name });
   });
 
   // Step 2: browser websocket <-> Proxmox vncwebsocket
@@ -67,24 +68,44 @@ export default async function consoleRoutes(app) {
     const upstream = new WebSocket(upstreamUrl, ['binary'], {
       headers: { Authorization: authHeader },
       ...tlsOptions,
+      handshakeTimeout: 10_000,
+      maxPayload: MAX_BUFFERED_BYTES,
     });
 
-    // Anything the browser sends before Proxmox is ready is queued.
+    // Keep at most one frame's worth of data while Proxmox connects or either
+    // peer stops reading, so one console cannot consume the panel's memory.
     const queue = [];
+    let queuedBytes = 0;
+    const forward = (socket, data, isBinary) => {
+      if (socket.readyState !== WebSocket.OPEN) return;
+      if (socket.bufferedAmount + data.length > MAX_BUFFERED_BYTES) {
+        client.terminate();
+        upstream.terminate();
+      } else {
+        socket.send(data, { binary: isBinary });
+      }
+    };
     client.on('message', (data, isBinary) => {
-      if (upstream.readyState === WebSocket.OPEN) upstream.send(data, { binary: isBinary });
-      else queue.push([data, isBinary]);
+      if (upstream.readyState === WebSocket.OPEN) return forward(upstream, data, isBinary);
+      if (upstream.readyState !== WebSocket.CONNECTING) return;
+      // A fixed frame count also bounds storage for zero-byte messages.
+      queuedBytes += data.length;
+      if (queuedBytes > MAX_BUFFERED_BYTES || queue.length >= 64) {
+        client.terminate();
+        upstream.terminate();
+        return;
+      }
+      queue.push([data, isBinary]);
     });
 
     upstream.on('open', () => {
-      for (const [data, isBinary] of queue) upstream.send(data, { binary: isBinary });
+      for (const [data, isBinary] of queue) forward(upstream, data, isBinary);
       queue.length = 0;
     });
-    upstream.on('message', (data, isBinary) => {
-      if (client.readyState === WebSocket.OPEN) client.send(data, { binary: isBinary });
-    });
+    upstream.on('message', (data, isBinary) => forward(client, data, isBinary));
 
     const closeBoth = () => {
+      queue.length = 0;
       if (client.readyState === WebSocket.OPEN) client.close();
       if (upstream.readyState === WebSocket.OPEN || upstream.readyState === WebSocket.CONNECTING) {
         upstream.terminate();
