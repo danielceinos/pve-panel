@@ -7,6 +7,7 @@ import { netMap } from '/netmap.js';
 import { signInSecondStep, renderSecurity } from '/shared/twofa.js';
 import { prepareSignIn, resumeSso } from '/shared/signin.js';
 import { renderPasskeys } from '/shared/passkeys.js';
+import { renderMcpTokens } from '/shared/mcp.js';
 
 const brandReady = applyBrand();
 document.querySelectorAll('[data-brand-mark]').forEach((el) => { el.innerHTML = brandMark(32); });
@@ -1879,6 +1880,7 @@ function openAccount() {
       </header>
       <div id="security"></div>
       <div id="passkeys" class="account-section"></div>
+      <div id="mcp" class="account-section"></div>
       ${state.account.panelVersion ? `
         <section class="security-card about-panel">
           <div>
@@ -1889,6 +1891,7 @@ function openAccount() {
     </div>`;
   renderSecurity($('#security'), { email: state.me.email });
   renderPasskeys($('#passkeys'));
+  renderMcpTokens($('#mcp'));
 }
 $('#nav-account').addEventListener('click', openAccount);
 

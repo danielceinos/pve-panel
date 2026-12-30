@@ -27,6 +27,14 @@ Customer endpoints (session required):
 | GET/POST/DELETE | `/api/vms/:vmid/tailscale` | Tailscale status / connect (auth key, mode, name) / disconnect |
 | POST | `/api/auth/2fa/verify`, `/api/auth/2fa/setup`, `/api/auth/2fa/activate` | Second sign-in step: code, or forced setup |
 | GET/POST | `/api/account/2fa`, `…/setup`, `…/activate`, `…/disable`, `…/recovery-codes` | Manage your own 2FA |
+| GET/POST | `/api/account/mcp-tokens` | List or create MCP tokens (the token is returned once) |
+| DELETE | `/api/account/mcp-tokens/:id` | Revoke an MCP token |
+
+MCP endpoint (personal token required, `Authorization: Bearer <token>`):
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/mcp` | Streamable HTTP MCP server acting as the token owner (`GET` and `DELETE` return `405`) |
 
 Admin endpoints (admin port, admin session required): `GET/POST /api/admin/users`,
 `PATCH/DELETE /api/admin/users/:id`, `GET /api/admin/vms`,

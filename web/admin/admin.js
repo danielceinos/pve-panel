@@ -87,6 +87,9 @@ const ACTION_LABELS = {
   passkey_added: 'Added a passkey',
   passkey_removed: 'Removed a passkey',
   admin_passkeys_removed: 'Removed passkeys of a user',
+  mcp_token_created: 'Created MCP token',
+  mcp_token_revoked: 'Removed MCP token',
+  mcp_tool_call: 'Used MCP tool',
   cli_twofa_reset: 'Reset two-factor authentication (command line)',
   sso_login_failed: 'Failed single sign-on',
   admin_sso_login_failed: 'Failed single sign-on (administration)',
@@ -1392,6 +1395,8 @@ export function createAdmin({ root, api, toast, fail, confirmAction, promptText,
                 if (d?.error) detail = d.error;
                 if (d?.reason && a.action.includes('sso')) detail = d.reason;
                 if (d?.passkey) detail = d.reason ? `passkey: ${d.reason}` : 'with a passkey';
+                if (d?.tool && a.action === 'mcp_tool_call') detail = d.tool;
+                if (d?.name && a.action.startsWith('mcp_token')) detail = d.name;
               } catch { /* ignore */ }
               return `
               <tr class="${a.action.endsWith('login_failed') || a.action.endsWith('_failed') ? 'row-warn' : ''}">

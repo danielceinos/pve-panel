@@ -662,6 +662,11 @@ dialog#delete-user { max-width: min(560px, calc(100vw - 32px)); }
 .passkey-list li { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap;
   padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-md); }
 .passkey-list li > div:first-child { display: grid; gap: 2px; }
+.token-reveal { display: grid; gap: 8px; padding: 12px; border: 1px solid color-mix(in srgb, var(--signal) 35%, var(--line));
+  border-radius: var(--r-md); background: var(--surface-2); }
+.token-reveal p { margin: 0; }
+.token-reveal .cmd { margin: 0; }
+.token-reveal .row { justify-content: flex-end; }
 
 /* Single sign-on */
 .sso-btn { text-decoration: none; padding: 12px 14px; gap: 10px; font-size: 15px; }

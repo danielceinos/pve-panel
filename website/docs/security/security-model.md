@@ -12,5 +12,11 @@ sidebar_position: 1
   bound to the user who created them.
 - **Sessions:** httpOnly, `SameSite=Strict` JWT cookie; the user is re-read from the
   database on every request so deleted accounts lose access immediately.
-- **Rate limits** on sign-in, power actions, snapshots and console.
+- **MCP tokens:** personal bearer tokens for `/mcp` are random 256-bit values. Only their
+  SHA-256 hash is stored, the secret is shown once, and revocation takes effect on the
+  next request. Creating one needs a recent sign-in or the password. Each tool call acts
+  as the token owner through the normal customer API, so ownership checks, plan limits
+  and audit logging apply; the admin API is not exposed. Tokens are deleted with the
+  account.
+- **Rate limits** on sign-in, power actions, snapshots, console and MCP.
 - **Audit log** of every sign-in and action, readable at `/api/admin/audit`.

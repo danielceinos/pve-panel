@@ -130,6 +130,7 @@ PVE Panel was built with substantial help from an AI assistant (**Claude by Anth
 - Back up, restore and download single files from backups (Proxmox Backup Server)
 - Create LXC containers from the images offered by the administrator
 - Manage their own two-factor authentication and passkeys
+- Connect AI assistants through MCP with personal access tokens
 - See which panel version they're using
 
 ### Administrator experience
@@ -689,6 +690,18 @@ Sign in with **fingerprint, face, device PIN or a security key** — no email, p
 
 Details: [Passkeys](https://sebastianflint.github.io/pve-panel/docs/security/passkeys).
 
+### MCP access
+
+Connect AI assistants to the customer panel through the **Model Context Protocol** (Streamable HTTP).
+
+- create, list and revoke personal tokens under **Account → MCP access**
+- the token is shown once; only its SHA-256 hash is stored
+- endpoint: `POST /mcp` on the customer portal, authenticated with `Authorization: Bearer <token>`
+- tools cover servers, power actions, snapshots, backups, templates, tasks and the account
+- tokens follow the same ownership rules, plan limits and audit log as the browser; the admin API is not exposed
+
+Details: [MCP access](https://sebastianflint.github.io/pve-panel/docs/features/mcp).
+
 ### OpenID Connect / SSO
 
 PVE Panel supports OpenID Connect for both the customer and administrator portals.
@@ -1035,6 +1048,7 @@ Key controls include:
 - Audit logging
 - Optional TOTP 2FA
 - Passkeys (WebAuthn) with required user verification
+- Hashed personal access tokens for MCP
 - OIDC with PKCE and token validation
 - Customer-specific SDN isolation
 - VM firewall enforcement (incoming and outgoing)
@@ -1242,6 +1256,7 @@ Only these file names (`logo.*`, `os-windows.*`, `os-linux.*`) are served, with 
 │   ├── tailscale.js
 │   ├── totp.js
 │   ├── passkeys.js
+│   ├── mcpTokens.js
 │   ├── expiry.js
 │   ├── setupcheck.js
 │   ├── appearance.js
@@ -1259,6 +1274,7 @@ Only these file names (`logo.*`, `os-windows.*`, `os-linux.*`) are served, with 
 │       ├── vms.js
 │       ├── console.js
 │       ├── vpn.js
+│       ├── mcp.js
 │       └── admin.js
 │
 ├── web/
@@ -1327,6 +1343,9 @@ Only these file names (`logo.*`, `os-windows.*`, `os-linux.*`) are served, with 
 | `GET/POST/DELETE` | `/api/vms/:vmid/tailscale` | Manage Tailscale |
 | `GET/POST` | `/api/account/2fa/...` | Manage 2FA |
 | `GET/POST/PATCH/DELETE` | `/api/account/passkeys/...` | Manage passkeys |
+| `GET/POST` | `/api/account/mcp-tokens` | List or create MCP tokens |
+| `DELETE` | `/api/account/mcp-tokens/:id` | Revoke an MCP token |
+| `POST` | `/mcp` | MCP server (Bearer token) |
 | `POST` | `/api/auth/passkey/options`, `/api/auth/passkey/verify` | Sign in with a passkey |
 | `POST` | `/api/invite/check`, `/api/invite/accept` | Invitation link: check it, set the password |
 
@@ -1425,6 +1444,7 @@ Every change is tested on GitHub; releases are only published when all tests pas
 |---|---|
 | Unit | 2FA (RFC 6238 vectors), secret encryption, SSO account rules, guest agent handling |
 | Passkeys | registration and sign-in with a software authenticator; phishing origin, missing user verification, forged signature, replayed counter |
+| MCP | personal tokens, Bearer auth, JSON-RPC methods, ownership and plan checks on tools |
 | Expiry | rules, reminders, stop, self-extension, grace period, deletion, and the safety rules |
 | Windows updates | checks, snapshot, progress, restarts in between, waiting for a restart, error messages, background tracking |
 | API | the real panel against a simulated Proxmox: sign-in & 2FA, ownership, provisioning, networks, plan limits, reinstall, resize, email & invitations, VPN, Tailscale, customer deletion |

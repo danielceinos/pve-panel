@@ -181,6 +181,21 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS passkeys_user ON passkeys(user_id);
 `);
 
+// Personal access tokens for MCP clients. Only the SHA-256 hash is stored;
+// the token itself is shown once when it is created.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS mcp_tokens (
+    id           INTEGER PRIMARY KEY,
+    user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name         TEXT NOT NULL,
+    token_hash   TEXT UNIQUE NOT NULL,
+    token_prefix TEXT NOT NULL,
+    created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    last_used_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS mcp_tokens_user ON mcp_tokens(user_id);
+`);
+
 // Expiry (opt-in per customer): servers are reminded, stopped at expiry, kept for
 // a grace period, then deleted (customer-created servers only).
 addColumn('users', 'expiry_mode', 'TEXT');                 // NULL | after_creation | fixed_date

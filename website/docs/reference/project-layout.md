@@ -12,7 +12,9 @@ src/
   auth.js            sign-in, session cookie, auth guards
   routes/vms.js      customer API: list, detail, power, graphs, snapshots, tasks
   routes/console.js  VNC ticket + websocket proxy to Proxmox
+  routes/mcp.js      MCP server (/mcp) and personal token endpoints
   routes/admin.js    admin API: users, limits, assignments, templates, audit log
+  mcpTokens.js       personal access tokens for MCP: hashing, listing, revocation
   provision.js       server creation/deletion jobs and quota checks
   network.js         per-customer SDN networks and VM firewall isolation
   windows.js         Windows setup through the QEMU guest agent

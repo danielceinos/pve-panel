@@ -20,6 +20,7 @@ import authPlugin from './auth.js';
 import vmRoutes from './routes/vms.js';
 import consoleRoutes from './routes/console.js';
 import vpnRoutes from './routes/vpn.js';
+import mcpRoutes from './routes/mcp.js';
 import { syncOnStartup } from './vpn.js';
 import { reapplyIsolation, syncVnetAliases } from './network.js';
 import adminRoutes from './routes/admin.js';
@@ -137,6 +138,7 @@ const customer = await buildServer('customer', async (app) => {
   await app.register(vmRoutes);
   await app.register(consoleRoutes);
   await app.register(vpnRoutes);
+  await app.register(mcpRoutes);
 
   await app.register(fastifyStatic, { root: web('customer') });
   await app.register(fastifyStatic, { root: web('shared'), prefix: '/shared/', decorateReply: false });

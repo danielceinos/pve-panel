@@ -424,6 +424,14 @@ export async function startMockPve({ port = 0 } = {}) {
     if (rest === '/rrddata') return send(res, Array.from({length:5},(_,i)=>({time:i,cpu:0.1*i,mem:1e9,maxmem:4e9,netin:100,netout:50})));
     if (rest === '/snapshot' && req.method === 'POST') { const b = await body(req); const v = vms.get(vmid);
       return send(res, task('qmsnapshot', vmid, 800, () => { (v.snaps ??= []).push({ name: b.snapname, description: b.description ?? '', snaptime: Math.floor(Date.now() / 1000), vmstate: b.vmstate ? 1 : 0 }); })); }
+    const snapRollback = rest.match(/^\/snapshot\/([^/]+)\/rollback$/);
+    if (snapRollback && req.method === 'POST') { const v = vms.get(vmid); const name = decodeURIComponent(snapRollback[1]);
+      if (!(v.snaps ?? []).some((s) => s.name === name)) return send(res, null, 500, `snapshot '${name}' does not exist`);
+      return send(res, task('qmrollback', vmid, 600, () => { v.snaps = v.snaps.filter((s) => s.name === name); })); }
+    const snapDelete = rest.match(/^\/snapshot\/([^/]+)$/);
+    if (snapDelete && req.method === 'DELETE') { const v = vms.get(vmid); const name = decodeURIComponent(snapDelete[1]);
+      if (!(v.snaps ?? []).some((s) => s.name === name)) return send(res, null, 500, `snapshot '${name}' does not exist`);
+      return send(res, task('qmsnapshotdel', vmid, 600, () => { v.snaps = v.snaps.filter((s) => s.name !== name); })); }
     if (rest === '/snapshot') return send(res, [...(vms.get(vmid)?.snaps ?? []), { name: 'current' }]);
     if (rest === '/vncproxy') return send(res, {port:5900, ticket:'PVEVNC:abc'});
     send(res, null, 501);
