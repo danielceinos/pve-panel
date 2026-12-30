@@ -1,3 +1,4 @@
+import '../support/unit-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
@@ -24,7 +25,7 @@ test('legacy MCP tokens are revoked once and new expiring tokens survive restart
     const migrate = () => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e',
       "import { db } from './src/db.js'; db.close();"], {
       cwd: process.cwd(), encoding: 'utf8', env: { ...process.env, DOTENV_CONFIG_PATH: path.join(dir, 'no-such.env'),
-        DB_PATH: file, JWT_SECRET: 'test-secret', PVE_URL: 'http://localhost:9', PVE_TOKEN_ID: 'test', PVE_TOKEN_SECRET: 'test' },
+         DB_PATH: file },
     });
     let result = migrate();
     assert.equal(result.status, 0, result.stderr);
