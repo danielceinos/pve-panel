@@ -644,9 +644,10 @@ customer-created guest has independently enforced isolation, including IPv6.
 This is a provider assertion, not a check by the panel.
 
 Manually assigned servers are never moved to a customer VNet or reconfigured.
-Their start, reboot, snapshot rollback and restore are blocked by default. Set
-`TRUST_ASSIGNED_NETWORKS=true` only after independently isolating **every**
-assigned server and all networks it can restore or roll back to, including IPv6.
+Their start, reboot, snapshot rollback, restore, console and file uploads are
+blocked by default. Set `TRUST_ASSIGNED_NETWORKS=true` only after independently
+isolating **every** assigned server and all networks it can restore or roll back
+to, including IPv6.
 This applies whether customer networks are enabled or not. Audit assignments and
 reassignments before granting access. The panel cannot verify this assertion.
 
@@ -945,7 +946,7 @@ Customers drop files anywhere on a server's page, and they land **inside the ser
 - up to 1 GB per file (`UPLOAD_MAX_MB`, `0` = off); every upload is in the activity log
 - not for containers (no guest agent); Red Hat, AlmaLinux and similar systems need a one-time setting
 
-Extra right: `VM.GuestAgent.Unrestricted` on the customer pool (Proxmox VE 8: `VM.Monitor`). Uploads write with administrator rights inside the server — switch them off if customers must not be administrators of the servers you assign.
+Extra right: `VM.GuestAgent.Unrestricted` on the customer pool. As for the console, the panel first checks the server's [network isolation](#-customer-network-isolation). Uploads write with administrator rights inside the server — switch them off if customers must not be administrators of the servers you assign.
 
 Details: [File uploads](https://sebastianflint.github.io/pve-panel/docs/features/file-uploads).
 

@@ -9,9 +9,10 @@ private network: an SDN VNet (`cu0001`, `cu0002`, …) with a `/24` subnet from
 customer creates join it. For manually assigned servers, the provider manages
 isolation outside the panel. Leave `TRUST_ASSIGNED_NETWORKS` off until you have
 verified the networks used by those servers, including their snapshots and
-backups. With the setting off, the panel blocks their starts, restarts and
-rollbacks. If you disable customer networks, self-service server creation is
-blocked unless you explicitly choose `TRUST_EXTERNAL_NETWORKS=true`.
+backups. With the setting off, the panel blocks their starts, restarts,
+rollbacks and restores, their console and file uploads. If you disable customer
+networks, self-service server creation is blocked unless you explicitly choose
+`TRUST_EXTERNAL_NETWORKS=true`.
 
 ```
 customer 1 ──▶ cu0001  10.100.1.0/24 ─┐
@@ -35,13 +36,14 @@ which the panel configures on every server it creates:
   allowed automatically.
 
 The panel checks configuration and firewall service status before it starts a
-managed server. At startup it reports older servers that need attention; it
-does not rewrite running servers or stop them automatically. Proxmox applies
-rules asynchronously, and its API cannot tell the panel which rules the host
-is enforcing at that instant. Use separate network controls to block guest
-traffic to other customers and management networks. Test those controls on
-your Proxmox nodes before giving customers access, including during startup and
-after a restore. See [Production hardening](../security/production-hardening.md).
+managed server, opens its console or uploads files to it. At startup it reports
+older servers that need attention; it does not rewrite running servers or stop
+them automatically. Proxmox applies rules asynchronously, and its API cannot tell
+the panel which rules the host is enforcing at that instant. Use separate network
+controls to block guest traffic to other customers and management networks. Test
+those controls on your Proxmox nodes before giving customers access, including
+during startup and after a restore. See
+[Production hardening](../security/production-hardening.md).
 
 One-time host setup:
 

@@ -17,10 +17,7 @@ export default async function uploadRoutes(app) {
 
   app.get('/api/vms/:vmid/uploads', {
     config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
-  }, async (req) => {
-    const { guest, path } = await ownedGuest(req);
-    return uploadInfo(guest, path);
-  });
+  }, async (req) => uploadInfo(await ownedGuest(req)));
 
   app.post('/api/vms/:vmid/uploads', {
     config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
@@ -48,10 +45,7 @@ export default async function uploadRoutes(app) {
         },
       },
     },
-  }, async (req, reply) => {
-    const { guest, path } = await ownedGuest(req);
-    return reply.code(201).send(await startUpload(req, guest, path, req.body));
-  });
+  }, async (req, reply) => reply.code(201).send(await startUpload(await ownedGuest(req), req.body)));
 
   // One block of a file
   app.put('/api/vms/:vmid/uploads/:id/:n', {
@@ -62,9 +56,9 @@ export default async function uploadRoutes(app) {
       querystring: { type: 'object', required: ['offset'], properties: { offset: { type: 'integer', minimum: 0 } } },
     },
   }, async (req, reply) => {
-    const { path } = await ownedGuest(req);
+    const upload = openUpload(req.params.id, await ownedGuest(req));
     if (!Buffer.isBuffer(req.body)) return reply.code(415).send({ error: 'Send the block as application/octet-stream' });
-    await takeBlock(openUpload(req, path), req.params.n, req.query.offset, req.body);
+    await takeBlock(upload, req.params.n, req.query.offset, req.body);
     return reply.code(204).send();
   });
 
@@ -75,14 +69,12 @@ export default async function uploadRoutes(app) {
       body: { type: 'object', additionalProperties: false, properties: { replace: { type: 'boolean' } } },
     },
   }, async (req, reply) => {
-    const { path } = await ownedGuest(req);
-    await finishFile(req, openUpload(req, path), req.params.n, req.body.replace);
+    await finishFile(req, openUpload(req.params.id, await ownedGuest(req)), req.params.n, req.body.replace);
     return reply.code(204).send();
   });
 
   app.delete('/api/vms/:vmid/uploads/:id', async (req, reply) => {
-    const { path } = await ownedGuest(req);
-    endUpload(openUpload(req, path)); // cleans up in the background
+    endUpload(openUpload(req.params.id, await ownedGuest(req))); // cleans up in the background
     return reply.code(204).send();
   });
 }

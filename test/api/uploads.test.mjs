@@ -259,6 +259,32 @@ test('an upload belongs to one customer and one server', { skip }, async () => {
   await lena.del(`/api/vms/101/uploads/${s.json.id}`);
 });
 
+test('an upload ends when its server becomes another one with the same ID', { skip }, async () => {
+  const s = await start(101, linux.home, [{ name: 'late', size: 0 }]);
+  const url = `/api/vms/101/uploads/${s.json.id}/0`;
+
+  // Created anew in Proxmox while the last command waits for a backup: it must not run there
+  const vm = stack.mock.vms.get(101);
+  const refused = new Promise((resolve) => {
+    Object.defineProperty(vm, 'agentError', { configurable: true, get() { resolve(); return [500, 'VM 101 is in frozen state']; } });
+  });
+  const last = lena.post(url);
+  await refused;
+  vm.rtime += 1;
+  delete vm.agentError;
+  assert.equal((await last).status, 409);
+  assert.equal(fs.existsSync(path.join(linux.home, 'late')), false);
+  vm.rtime -= 1;
+
+  // Assigned to someone else and back
+  const eva = await stack.customerWith('eva@example.com');
+  const a = await stack.adminSession();
+  for (const who of [eva, lena]) assert.equal((await a.put('/api/admin/vms/101', { userId: who.userId })).status, 200);
+  const r = await lena.post(url);
+  assert.equal(r.status, 404);
+  assert.match(r.json.error, /has ended/);
+});
+
 test('UPLOAD_MAX_MB=0 switches uploads off', async () => {
   const off = await startStack({ env: { UPLOAD_MAX_MB: '0' } });
   try {

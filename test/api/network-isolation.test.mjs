@@ -58,5 +58,11 @@ test('disabled networks and assigned servers require explicit provider trust', {
     const started = await user.post('/api/vms/101/power/start');
     assert.equal(started.status, 409, started.text);
     assert.equal(stack.mock.vms.get(101).status, 'stopped');
+    // A running server: neither its console nor uploads give control over it
+    assert.equal((await admin.put('/api/admin/vms/102', { userId: user.userId })).status, 200);
+    for (const r of [await user.post('/api/vms/102/console'), await user.get('/api/vms/102/uploads')]) {
+      assert.equal(r.status, 409, r.text);
+      assert.match(r.json.error, /^Network isolation/);
+    }
   } finally { await stack.stop(); }
 });

@@ -51,8 +51,10 @@ substitute for independent network isolation and recovery checks.
   the token owner through the normal customer API; the admin API is not exposed.
   Password resets and account security resets revoke tokens. Legacy non-expiring
   tokens are revoked during migration.
-- **File uploads** pass the same ownership check on every request. They write into the
-  customer's own server with administrator rights, so whoever may upload controls that
-  server; `UPLOAD_MAX_MB=0` switches them off ([File uploads](../features/file-uploads.md)).
+- **File uploads** are bound to the server assignment that started them. Every request, and
+  every command inside the server, checks it again; an upload ends when the server is
+  reassigned or replaced. Uploads write with administrator rights, so whoever may upload
+  controls the server: like the console, they need its network isolation to be verified.
+  `UPLOAD_MAX_MB=0` switches them off ([File uploads](../features/file-uploads.md)).
 - **Rate limits** on sign-in, power actions, snapshots, console and MCP.
 - **Audit log** of every sign-in and action, readable at `/api/admin/audit`.

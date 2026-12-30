@@ -15,7 +15,8 @@ import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import { audit } from './db.js';
 import { config } from './config.js';
-import { pve } from './pve.js';
+import { pve, guestPath, verifyGuestIdentity } from './pve.js';
+import { checkGuestNetwork } from './network.js';
 import { agentExec, agentWrite, retryWhileBusy, WRITE_MAX } from './agent.js';
 import { uploadCommand } from './uploadscripts.js';
 
@@ -69,11 +70,14 @@ function explain(err) {
 // ---- Commands inside the server -----------------------------------------------------
 
 /** Runs one of the upload commands; returns its answers as [{ key, code, detail }]. */
-async function run({ path, windows }, what, lines, patienceMs = 45_000) {
+async function run({ row, windows }, what, lines, patienceMs = 45_000) {
   let r;
   try {
-    r = await retryWhileBusy(() => agentExec(path, uploadCommand(what, windows), 120_000, `${lines.join('\n')}\n`,
-      { firstCheckMs: windows ? 500 : 150 }), patienceMs);
+    r = await retryWhileBusy(async () => {
+      // Commands also run after the request that caused them: the server may be another one by then
+      const path = guestPath(await verifyGuestIdentity(row));
+      return agentExec(path, uploadCommand(what, windows), 120_000, `${lines.join('\n')}\n`, { firstCheckMs: windows ? 500 : 150 });
+    }, patienceMs);
   } catch (err) { throw explain(err); }
   const answers = r.out.split(/\r?\n/).filter((l) => l.includes('=')).map((l) => {
     const at = l.indexOf('=');
@@ -98,17 +102,18 @@ async function run({ path, windows }, what, lines, patienceMs = 45_000) {
 const answerTo = (answers, key) => answers.find((a) => a.key === String(key));
 
 /** Checks that files can go into this VM now; returns what the commands need to know. */
-async function serverFor(guest, path) {
+async function serverFor({ row, guest, path }) {
   if (!uploadsEnabled()) throw new UploadError(404, 'Uploading files is switched off by your provider');
   if (guest.type !== 'qemu') throw new UploadError(400, 'Files can only be uploaded to virtual machines, not to containers');
   const [status, cfg] = await Promise.all([pve.get(`${path}/status/current`), pve.get(`${path}/config`)]);
   if (status.status !== 'running') throw new UploadError(409, 'Start the server to upload files.');
-  return { path, windows: /^w/.test(cfg.ostype ?? ''), user: cfg.ciuser ?? '' };
+  await checkGuestNetwork(path, row); // as for the console: who can write files controls the server
+  return { row, windows: /^w/.test(cfg.ostype ?? ''), user: cfg.ciuser ?? '' };
 }
 
 /** For the Files tab: the suggested folder and the limits. Throws when uploads can't work now. */
-export async function uploadInfo(guest, path) {
-  const server = await serverFor(guest, path);
+export async function uploadInfo(owned) {
+  const server = await serverFor(owned);
   const found = await run(server, 'info', [b64(server.user)], 0);
   return {
     folder: unb64(answerTo(found, 'folder')?.code ?? ''),
@@ -146,12 +151,13 @@ function problemWith({ name, size }, windows, taken) {
 // ---- Uploads ---------------------------------------------------------------------------
 
 const uploads = new Map(); // id -> upload
+const openFor = (userId) => [...uploads.values()].filter((u) => u.row.user_id === userId);
 
 /** Starts an upload of one or more files into a folder; says for each whether its name is free. */
-export async function startUpload(req, guest, path, { folder: wanted, files }) {
-  const server = await serverFor(guest, path);
+export async function startUpload(owned, { folder: wanted, files }) {
+  const server = await serverFor(owned);
   const folder = checkedFolder(wanted, server.windows);
-  if ([...uploads.values()].filter((u) => u.userId === req.account.id).length >= MAX_UPLOADS) {
+  if (openFor(server.row.user_id).length >= MAX_UPLOADS) {
     throw new UploadError(429, 'Too many uploads are open. Wait until one of them has finished.');
   }
   const taken = new Set();
@@ -182,7 +188,7 @@ export async function startUpload(req, guest, path, { folder: wanted, files }) {
   });
 
   const u = {
-    id, folder, ...server, vmid: guest.vmid, userId: req.account.id,
+    id, folder, ...server,
     slash: server.windows ? '\\' : '/', temp: unb64(answerTo(found, 'temp').code),
     waiting: 0, jobs: [], working: false, idle: Promise.resolve(),
     files: files.map((f, n) => ({
@@ -197,10 +203,13 @@ export async function startUpload(req, guest, path, { folder: wanted, files }) {
   return { id, folder, files: states };
 }
 
-/** The customer's open upload, or 404. `path` is where the server runs now (it may have moved). */
-export function openUpload(req, path) {
-  const u = uploads.get(req.params.id);
-  if (!u || u.userId !== req.account.id || u.vmid !== Number(req.params.vmid)) {
+/**
+ * An open upload to this server, or 404. It ends when the server is assigned or installed
+ * again: that changes the token. `path` is where the server runs now (it may have moved).
+ */
+export function openUpload(id, { row, path }) {
+  const u = uploads.get(id);
+  if (u?.row.assignment_token !== row.assignment_token) {
     throw new UploadError(404, 'This upload has ended. Add the files again.');
   }
   u.path = path;
@@ -226,7 +235,7 @@ export async function takeBlock(u, n, offset, data) {
   }
   if (offset > f.received) throw new UploadError(409, 'A block of this file is missing. Add the file again.');
   if (offset === f.received) {
-    const waiting = [...uploads.values()].reduce((sum, x) => sum + (x.userId === u.userId ? x.waiting : 0), 0);
+    const waiting = openFor(u.row.user_id).reduce((sum, x) => sum + x.waiting, 0);
     if (waiting >= MAX_WAITING) throw new UploadError(429, 'The server is still busy with the last blocks. Try again in a moment.');
     f.received += data.length;
     u.waiting += 1;
@@ -306,7 +315,7 @@ export async function finishFile(req, u, n, replace) {
     await f.last;
     await f.joining;
     await join(u, f, { replace });
-    audit(req, u.vmid, 'file_upload', { file: `${u.folder.replace(/[\\/]$/, '')}${u.slash}${f.name}`, size: f.size });
+    audit(req, u.row.vmid, 'file_upload', { file: `${u.folder.replace(/[\\/]$/, '')}${u.slash}${f.name}`, size: f.size });
   })().catch((err) => {
     f.finished = null;
     throw err;

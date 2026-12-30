@@ -80,11 +80,13 @@ replaced files keep theirs.
 
 ## For administrators
 
-- **Right in Proxmox:** uploads need `VM.GuestAgent.Unrestricted` on the customer pool
-  (Proxmox VE 8: `VM.Monitor`, already part of the basics) — see
+- **Right in Proxmox:** uploads need `VM.GuestAgent.Unrestricted` on the customer pool — see
   [Prepare Proxmox VE](../installation/proxmox#guest-agent-commands-windows-tailscale-windows-updates-uploads).
   Without it, customers are told to ask you, and the
   [Setup check](../administration/setup-check) warns and shows the command.
+- **Network isolation:** as for the console, the panel first checks the isolation of the
+  server's network. Servers you assigned by hand need `TRUST_ASSIGNED_NETWORKS=true` — see
+  [Customer networks](../networking/customer-networks).
 - **Largest file:** `UPLOAD_MAX_MB` in `.env` (default 1024). `0` switches uploads off for
   everyone: no Files tab, and no warning in the setup check.
 - **Activity log:** every uploaded file is recorded with the customer, the server and its

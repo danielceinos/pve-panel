@@ -30,7 +30,7 @@ test('a different registration with the same uid is not the assigned server', as
   for (const [method, url, body] of [
     ['get', '/api/vms/101'], ['post', '/api/vms/101/power/start'],
     ['post', '/api/vms/101/console'], ['get', '/api/vms/101/tailscale'],
-    ['get', '/api/vms/101/updates'], ['post', '/api/vms/101/resize', { cores: 4 }],
+    ['get', '/api/vms/101/updates'], ['get', '/api/vms/101/uploads'], ['post', '/api/vms/101/resize', { cores: 4 }],
     ['post', '/api/vms/101/reinstall', { templateId: 9000 }], ['del', '/api/vms/101'],
   ]) assert.equal((await customer[method](url, body)).status, 404, url);
   assert.equal((await admin.post('/api/admin/vms/101/power/start')).status, 404);
