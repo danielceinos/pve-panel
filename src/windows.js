@@ -45,7 +45,8 @@ Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
 `;
 
 /** Switches Windows to DHCP and waits for an address inside the customer's subnet. */
-async function useCustomerNetwork(path, net, timeoutMs = 3 * 60_000) {
+async function useCustomerNetwork(path, net, verify, timeoutMs = 3 * 60_000) {
+  await verify();
   const r = await agentExec(path, powershellScript(RESET_NETWORK_SCRIPT), 180_000);
   if (!r.out.includes('done')) {
     throw new Error(`Switching Windows to DHCP failed: ${r.err.trim() || `exit code ${r.code}`}`);
@@ -55,6 +56,7 @@ async function useCustomerNetwork(path, net, timeoutMs = 3 * 60_000) {
   const end = Date.now() + timeoutMs;
   let seen = '';
   while (Date.now() < end) {
+    await verify();
     const ips = await agentExec(path, powershellScript(IPV4_ADDRESSES_SCRIPT), 60_000);
     seen = ips.out.split(/\s+/).filter(Boolean).join(', ');
     if (ips.out.split(/\s+/).some((ip) => ip.startsWith(prefix))) return;
@@ -79,11 +81,12 @@ async function useCustomerNetwork(path, net, timeoutMs = 3 * 60_000) {
  * screen and Windows is waiting for someone to click through; fail with a clear
  * message instead of waiting for the full timeout.
  */
-async function waitForWindowsSetup(path, timeoutMs, progress) {
+async function waitForWindowsSetup(path, timeoutMs, progress, verify) {
   const end = Date.now() + timeoutMs;
   const oobeLimit = config.windows.oobeTimeoutMs;
   let oobeSince = null;
   while (Date.now() < end) {
+    await verify();
     try {
       await pve.post(`${path}/agent/ping`);
       const r = await agentExec(path, powershell(`(Get-ItemProperty '${SETUP_STATE_KEY}').ImageState`), 60_000);
@@ -113,9 +116,10 @@ class OobeStuckError extends Error {
   }
 }
 
-async function waitForAgent(path, timeoutMs) {
+async function waitForAgent(path, timeoutMs, verify) {
   const end = Date.now() + timeoutMs;
   while (Date.now() < end) {
+    await verify();
     try {
       await pve.post(`${path}/agent/ping`);
       return;
@@ -161,7 +165,8 @@ Set-LocalUser -Name '${user}' -Password (ConvertTo-SecureString $pw -AsPlainText
 'set'
 `;
 
-async function passwordWorks(path, user, password) {
+async function passwordWorks(path, user, password, verify) {
+  await verify();
   const r = await agentExec(path, powershellScript(CHECK_PASSWORD_SCRIPT(user)), 60_000, password);
   return r.out.includes('valid') && !r.out.includes('invalid');
 }
@@ -171,45 +176,50 @@ async function passwordWorks(path, user, password) {
  * set-user-password can report success without the password changing, so the
  * result is always checked, with Set-LocalUser as a second method.
  */
-async function ensurePassword(path, user, password) {
+async function ensurePassword(path, user, password, verify) {
   if (!/^[\w .-]{1,32}$/.test(user)) throw new Error(`Invalid Windows user name "${user}" in the template settings`);
 
+  await verify();
   await pve.post(`${path}/agent/set-user-password`, { username: user, password }).catch(() => {});
-  if (await passwordWorks(path, user, password)) return;
+  if (await passwordWorks(path, user, password, verify)) return;
 
+  await verify();
   const r = await agentExec(path, powershellScript(SET_PASSWORD_SCRIPT(user)), 60_000, password);
-  if (await passwordWorks(path, user, password)) return;
+  if (await passwordWorks(path, user, password, verify)) return;
 
   throw new Error(`The password for ${user} could not be set`
     + `${r.err.trim() ? `: ${r.err.trim().split('\n')[0].trim().replace(/\.$/, '')}` : ''}. Please contact support.`);
 }
 
-export async function setupWindows({ path, node, hostname, adminUser, password, net, progress }) {
+export async function setupWindows({ path, node, hostname, adminUser, password, net, progress, verify }) {
   progress('Waiting for Windows setup to finish');
-  await waitForWindowsSetup(path, 45 * 60_000, progress);
+  await waitForWindowsSetup(path, 45 * 60_000, progress, verify);
 
   progress('Setting the password');
-  await ensurePassword(path, adminUser, password);
+  await ensurePassword(path, adminUser, password, verify);
 
   if (net) {
     progress('Connecting to your private network');
-    await useCustomerNetwork(path, net);
+    await useCustomerNetwork(path, net, verify);
   }
 
   progress('Setting the computer name');
   // hostname is validated (letters, digits, hyphens; max 15), so it's safe to embed.
+  await verify();
   const current = await agentExec(path, powershell('$env:COMPUTERNAME'));
   if (current.out.trim().toLowerCase() !== hostname.toLowerCase()) {
+    await verify();
     const r = await agentExec(path, powershell(`Rename-Computer -NewName '${hostname}' -Force`));
     if (r.code !== 0) throw new Error(`Renaming the computer failed: ${r.err.trim() || `exit code ${r.code}`}`);
 
     progress('Restarting');
+    await verify();
     await waitTask(node, await pve.post(`${path}/status/reboot`));
-    await waitForAgent(path, 10 * 60_000);
+    await waitForAgent(path, 10 * 60_000, verify);
   }
 
   // Final check after everything, including the restart: the customer's
   // password must work and the template's temporary one must not.
   progress('Checking the password');
-  await ensurePassword(path, adminUser, password);
+  await ensurePassword(path, adminUser, password, verify);
 }

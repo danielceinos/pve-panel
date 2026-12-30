@@ -139,9 +139,11 @@ async function checkProxmox(c, ctx) {
   const version = String(r.data?.version ?? '');
   ctx.major = Number(version.split('.')[0]) || 0;
   c.add('proxmox', 'pve:reach', 'ok', `Connected to Proxmox VE ${version}`, `Answer in ${r.ms} ms.`);
-  if (ctx.major && ctx.major < 8) {
+  const parts = version.match(/^(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number);
+  if (!parts || parts[0] < 9 || (parts[0] === 9 && (parts[1] < 2 || (parts[1] === 2 && parts[2] < 33)))) {
     c.add('proxmox', 'pve:version', 'warn', `Proxmox VE ${version} is older than the supported versions`,
-      'The panel is built and tested for Proxmox VE 8 and 9.', { text: 'Upgrade Proxmox VE.' });
+      'Guest ownership requires pve-manager 9.2.33 or newer on every node. This check sees only the connected node.',
+      { text: 'Upgrade every Proxmox VE node before assigning customer servers.' });
   }
 
   const pveProtocol = new URL(config.pve.url).protocol.replace(':', '');
@@ -188,6 +190,8 @@ async function requirements(ctx) {
     [agentAudit, 'show IP addresses (guest agent)', 'warn'],
   ];
   if (ctx.creating) {
+    reqs.push({ path: '/vms', label: 'Guest identity during creation', role: 'PanelGuestAudit',
+      privs: [['VM.Audit', 'verify a guest before it joins the pool']] });
     for (const p of ['VM.Allocate', 'VM.Config.CPU', 'VM.Config.Memory', 'VM.Config.Disk', 'VM.Config.Cloudinit',
       'VM.Config.Options', 'VM.Config.Network']) poolPrivs.push([p, 'create servers']);
   }

@@ -7,10 +7,28 @@ Before production, follow the [production hardening checklist](./production-hard
 and validate it on your own Proxmox environment. These controls are not a
 substitute for independent network isolation and recovery checks.
 
-- **Ownership:** `ownedGuest()` in `routes/vms.js` is the single gate for every
-  per-server route. Add new per-server routes through it.
-- **Node lookup:** the node is resolved from `/cluster/resources` on each request,
-  so live migration doesn't break anything.
+- **Ownership:** assignments bind the customer and VMID to Proxmox's guest `uid`
+  and registration time `rtime`. `verifyGuestIdentity(row)` fetches fresh cluster
+  resources and checks the current database assignment before a guest action. A
+  missing or changed identity fails closed. Lists do not expose another guest's
+  details. Proxmox VE 9.2.33 or newer is required on every node; older versions and
+  old panel assignments without a verified identity are not trusted. An admin must
+  verify and explicitly reassign those servers after upgrading.
+- **Creation:** the panel puts a one-use marker in the new guest's description,
+  captures its native identity while the creation task is running and the guest
+  is locked, then checks both identity and marker after the task succeeds. This
+  needs read-only `VM.Audit` on `/vms`, because a clone joins its pool only after
+  creation. The native identity, not the marker, is used afterwards.
+  If this cannot be verified in time, setup fails closed. Reinstall binds the new
+  guest identity. Restoring over an existing guest keeps its Proxmox identity;
+  restoring to a free VMID gets a new registration time and needs reassignment.
+- **Node lookup:** the node and guest identity come from fresh `/cluster/resources`
+  for actions, so live migration does not depend on a stored node.
+- **Limits:** Proxmox does not offer an atomic “perform this action only if this
+  identity still matches” API. A privileged operator changing a guest between the
+  check and the action can still race the panel. Keep Proxmox access restricted and
+  coordinate external guest changes with the panel. The panel trusts Proxmox to
+  protect its own read-only identity metadata.
 - **Tasks:** users can only poll task IDs recorded in the `tasks` table for them.
 - **Console:** console sessions are single-use, expire after 30 seconds, and are
   bound to the user who created them.

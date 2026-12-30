@@ -9,7 +9,7 @@
 // restart never repeats or skips one.
 
 import { db, audit } from './db.js';
-import { clusterGuests, guestPath, pve, waitTask } from './pve.js';
+import { clusterGuests, guestPath, pve, waitTask, verifyGuestIdentity } from './pve.js';
 import { destroyServer } from './cleanup.js';
 import {
   emailConfigured, sendMail, expiryReminderMessage, expiredMessage,
@@ -184,7 +184,7 @@ async function runOnce({ log, now = Date.now() } = {}) {
         if (!row.expired_at) {
           if (now >= exp) {
             // Expired: stop it (data stays), customer can no longer start it
-            const guest = guests.get(row.vmid);
+            const guest = await verifyGuestIdentity(row);
             if (guest && guest.status !== 'stopped') {
               await waitTask(guest.node, await pve.post(`${guestPath(guest)}/status/stop`));
             }
@@ -225,7 +225,7 @@ async function runOnce({ log, now = Date.now() } = {}) {
         if (settings.pauseDeletions) { summary.paused.push(name); continue; }
         if (!sent.has('expired') && !sent.has('final')) { summary.blocked.push(name); continue; }
 
-        await destroyServer(actor, row.vmid);
+        await destroyServer(actor, row.vmid, row);
         await notify(row, expiryDeletedMessage(row));
         audit(actor, row.vmid, 'server_expired_deleted', { expiredAt: row.expired_at });
         summary.deleted.push(name);

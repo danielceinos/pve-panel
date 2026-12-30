@@ -20,6 +20,7 @@ them against your Proxmox version and enabled features.
 |---|---|---|
 | **Basics** (always) | `/pool/customers` | PanelCustomer: `VM.Audit VM.PowerMgmt VM.Console VM.Snapshot VM.Snapshot.Rollback` + guest agent read¹ |
 | Customers create servers | `/pool/customers` | + `VM.Allocate VM.Config.CPU VM.Config.Memory VM.Config.Disk VM.Config.Cloudinit VM.Config.Options VM.Config.Network` |
+| Read guest identities during creation | `/vms` | PanelGuestAudit: `VM.Audit` |
 | Templates | `/pool/templates` | PanelTemplate: `VM.Audit VM.Clone` |
 | Disk storage for new servers | `/storage/<disk storage>` | PanelStorage: `Datastore.AllocateSpace Datastore.Audit` |
 | Containers from images (LXC) | `/storage/<image storage>`, e.g. `/storage/local` | PanelImages: `Datastore.Audit` (plus "create servers") |
@@ -30,14 +31,21 @@ them against your Proxmox version and enabled features.
 | | `/storage/<backup storage>` | PanelBackup: `Datastore.AllocateSpace Datastore.Audit` |
 | Datacenter firewall read | `/` (not inherited) | PanelAudit: `Sys.Audit`, when needed for checks or enabled networking |
 
-¹ Proxmox VE 9: `VM.GuestAgent.Audit` · Proxmox VE 8: `VM.Monitor`
-² Proxmox VE 9: `VM.GuestAgent.Unrestricted` · Proxmox VE 8: `VM.Monitor`
-
-The privilege names changed in Proxmox VE 9 (`VM.Monitor` was split into
-`VM.GuestAgent.*`). The commands below use the PVE 9 names; on PVE 8 replace both
-`VM.GuestAgent.Audit` and `VM.GuestAgent.Unrestricted` with `VM.Monitor`.
+¹ `VM.GuestAgent.Audit` · ² `VM.GuestAgent.Unrestricted`.
 
 ## The basics
+
+**Guest ownership requires Proxmox VE 9.2.33 or newer on every node.** The panel
+checks each guest's Proxmox identity using `VM.Audit`; no extra write privilege is
+needed for that check. Older versions do not provide a safe identity for both VMs
+and containers, so assignments without it are unavailable to customers. Upgrade
+all nodes before assigning servers. An older guest may need a configuration change
+on an upgraded node before Proxmox gives it an identity.
+
+After upgrading an existing panel, review each existing assignment in Proxmox and
+explicitly assign it again in the Servers tab (or with `vm:assign`). The panel does
+not automatically trust an old assignment based only on its server ID. Reassigning
+a different guest clears the old server's panel setup state and expiry settings.
 
 ```bash
 pveum user add panel@pve --comment "PVE Panel"
@@ -76,8 +84,18 @@ See [Proxmox user management](https://pve.proxmox.com/wiki/User_Management#API_T
 
 Skip this if you only assign servers yourself.
 
+During a clone Proxmox adds the guest to its pool only after the copy finishes.
+To verify the guest while the creation task holds its lock, the panel therefore
+needs read-only `VM.Audit` on `/vms`. This lets the token see metadata for all
+guests, not just the customer pool. The panel still filters customer access by
+assignment and guest identity. Do not enable self-service creation if you cannot
+grant this read-only access.
+
 ```bash
 # Clone and configure servers (CPU, memory, disk size, cloud-init, network)
+pveum role add PanelGuestAudit --privs "VM.Audit"
+pveum acl modify /vms --users panel@pve --roles PanelGuestAudit
+
 pveum role modify PanelCustomer --append 1 \
   --privs "VM.Allocate VM.Clone VM.Config.CPU VM.Config.Memory VM.Config.Disk VM.Config.Cloudinit VM.Config.Options VM.Config.Network"
 
@@ -119,7 +137,6 @@ through the guest agent), when **Tailscale** is on (`TAILSCALE_ENABLED=true`), o
 ```bash
 # Proxmox VE 9
 pveum role modify PanelCustomer --append 1 --privs "VM.GuestAgent.Unrestricted"
-# Proxmox VE 8: VM.Monitor (already in the role if you used it for the basics)
 ```
 
 This lets the panel run commands inside the customer servers through the guest agent.
@@ -154,7 +171,7 @@ With `VPN_ENABLED=true`, the panel configures WireGuard on the gateway VM throug
 guest agent (replace `150` with its VMID, `VPN_GATEWAY_VMID`):
 
 ```bash
-# Proxmox VE 9 (on PVE 8: "VM.Audit VM.Monitor")
+# Proxmox VE 9
 pveum role add PanelGateway --privs "VM.Audit VM.GuestAgent.Unrestricted"
 pveum acl modify /vms/150 --users panel@pve --roles PanelGateway
 ```

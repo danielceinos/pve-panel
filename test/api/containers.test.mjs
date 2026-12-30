@@ -117,6 +117,7 @@ test('reinstall: from a container image only, keeps the MAC address', { timeout:
   assert.equal(toVm.status, 400);
   assert.match(toVm.json.error, /container image/);
   const mac = /hwaddr=([^,]+)/.exec(stack.mock.vms.get(vmid).cfg.net0)[1];
+  const identity = { uid: stack.mock.vms.get(vmid).uid, rtime: stack.mock.vms.get(vmid).rtime };
   const r = await lena.post(`/api/vms/${vmid}/reinstall`, { templateId: ctId, password: 'another-secret-456' });
   assert.equal(r.status, 202, r.text);
   const done = await waitFor(async () => {
@@ -124,6 +125,7 @@ test('reinstall: from a container image only, keeps the MAC address', { timeout:
     return v?.state === 'ready' && stack.mock.ctCreates.filter((c) => Number(c.vmid) === vmid).length === 2 ? v : null;
   }, { timeout: 40_000, what: 'the reinstall' });
   assert.equal(done.state, 'ready');
+  assert.notDeepEqual({ uid: stack.mock.vms.get(vmid).uid, rtime: stack.mock.vms.get(vmid).rtime }, identity);
   const again = stack.mock.ctCreates.filter((c) => Number(c.vmid) === vmid).at(-1);
   assert.match(again.net0, new RegExp(`hwaddr=${mac}`));
   assert.equal(again.rootfs, 'local-lvm:12', 'same size as before');

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { Agent, fetch } from 'undici';
 import { config } from './config.js';
+import { db } from './db.js';
 
 const ca = config.pve.caFile ? fs.readFileSync(config.pve.caFile) : undefined;
 
@@ -164,6 +165,42 @@ export async function locateGuest(vmid) {
     throw err;
   }
   return guest; // { vmid, node, type: 'qemu' | 'lxc', name, status, ... }
+}
+
+/** Proxmox VE 9.2.33+: identity is scoped to a guest registration, not its VMID. */
+export function guestIdentityMatches(row, guest) {
+  return !!row && !!guest && !guest.template && ['qemu', 'lxc'].includes(guest.type) && row.type === guest.type
+    && Number(row.vmid) === Number(guest.vmid)
+    && /^[a-z2-7]{20}$/.test(row.guest_uid ?? '')
+    && Number.isSafeInteger(row.guest_rtime) && row.guest_rtime >= 0
+    && guest.uid === row.guest_uid && Number.isSafeInteger(guest.rtime)
+    && guest.rtime === row.guest_rtime;
+}
+
+/** Fetch the current guest for an explicit administrator assignment or new creation. */
+export async function guestForBinding(vmid) {
+  const guest = (await clusterGuests(true)).get(Number(vmid));
+  if (!guest || !guestIdentityMatches({ vmid, type: guest.type, guest_uid: guest.uid, guest_rtime: guest.rtime }, guest)) {
+    const err = new Error('Guest identity is unavailable. Proxmox VE 9.2.33 or newer is required.');
+    err.statusCode = 409;
+    throw err;
+  }
+  return guest;
+}
+
+/** Freshly verify both the persisted assignment and the registered Proxmox guest. */
+export async function verifyGuestIdentity(row) {
+  const guest = row && (await clusterGuests(true)).get(Number(row.vmid));
+  const current = row && db.prepare('SELECT * FROM vms WHERE vmid = ?').get(row.vmid);
+  if (!guestIdentityMatches(row, guest) || !guestIdentityMatches(current, guest)
+      || current.user_id !== row.user_id || current.guest_uid !== row.guest_uid
+      || current.guest_rtime !== row.guest_rtime || !row.assignment_token
+      || current.assignment_token !== row.assignment_token) {
+    const err = new Error('Server not found');
+    err.statusCode = 404;
+    throw err;
+  }
+  return guest;
 }
 
 export function guestPath(guest) {

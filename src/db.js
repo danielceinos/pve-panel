@@ -194,6 +194,19 @@ addColumn('vms', 'state', "TEXT NOT NULL DEFAULT 'ready'");
 addColumn('vms', 'error', 'TEXT');
 addColumn('vms', 'created_by_customer', 'INTEGER NOT NULL DEFAULT 0');
 addColumn('vms', 'spec', 'TEXT'); // JSON: requested { cores, memoryMb, diskGb }
+// Existing assignments are deliberately left unverified until an admin reassigns them.
+addColumn('vms', 'guest_uid', 'TEXT');
+addColumn('vms', 'guest_rtime', 'INTEGER');
+// Distinguish assignments even if the same guest later returns to the same owner.
+addColumn('vms', 'assignment_token', 'TEXT');
+db.exec(`
+  UPDATE vms SET assignment_token = lower(hex(randomblob(16))) WHERE assignment_token IS NULL;
+  CREATE TRIGGER IF NOT EXISTS vms_identity_assignment_insert AFTER INSERT ON vms
+  BEGIN UPDATE vms SET assignment_token = lower(hex(randomblob(16))) WHERE vmid = NEW.vmid; END;
+  CREATE TRIGGER IF NOT EXISTS vms_identity_assignment_change AFTER UPDATE OF user_id, type, guest_uid, guest_rtime ON vms
+  WHEN NEW.user_id IS NOT OLD.user_id OR NEW.type IS NOT OLD.type OR NEW.guest_uid IS NOT OLD.guest_uid OR NEW.guest_rtime IS NOT OLD.guest_rtime
+  BEGIN UPDATE vms SET assignment_token = lower(hex(randomblob(16))) WHERE vmid = NEW.vmid; END;
+`);
 
 // Templates customers may create servers from
 db.exec(`
@@ -364,6 +377,9 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS winupdates_vm ON winupdates(vmid);
 `);
+addColumn('winupdates', 'guest_uid', 'TEXT');
+addColumn('winupdates', 'guest_rtime', 'INTEGER');
+addColumn('winupdates', 'assignment_token', 'TEXT');
 
 // Backups (Proxmox Backup Server through the Proxmox VE API).
 // assigned_at: since when the server belongs to its current customer (kept for
@@ -441,6 +457,10 @@ db.exec(`
     last_error  TEXT
   );
 `);
+// Old queued jobs have no trustworthy guest binding and must not resume.
+addColumn('backup_jobs', 'guest_uid', 'TEXT');
+addColumn('backup_jobs', 'guest_rtime', 'INTEGER');
+addColumn('backup_jobs', 'assignment_token', 'TEXT');
 
 // Existing backups tables from older releases need the provenance columns.
 addColumn('backups', 'assignment_id', 'TEXT');

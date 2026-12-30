@@ -11,7 +11,7 @@
 
 import crypto from 'node:crypto';
 import { db, audit } from './db.js';
-import { pve, clusterGuests, guestPath, waitTask } from './pve.js';
+import { pve, verifyGuestIdentity, guestPath, waitTask } from './pve.js';
 import { agentExec } from './agent.js';
 import { config } from './config.js';
 
@@ -199,8 +199,7 @@ function publicRun(r) {
 }
 
 async function guestOf(row) {
-  const guest = (await clusterGuests(true)).get(row.vmid);
-  if (!guest) throw new UpdateError(404, 'Server not found');
+  const guest = await verifyGuestIdentity(row);
   return { guest, path: guestPath(guest) };
 }
 
@@ -245,16 +244,19 @@ export async function startUpdates(req, row, { scope = 'security', snapshot = tr
     }
     const d = new Date();
     snapName = `before_updates_${d.toISOString().slice(0, 16).replace(/[-:T]/g, '')}`;
+    await verifyGuestIdentity(row);
     await waitTask(guest.node, await pve.post(`${path}/snapshot`, { snapname: snapName, description: 'Before Windows updates (PVE Panel)' }));
   }
 
   const runId = crypto.randomUUID();
   const cfg = { runId, scope: scope === 'all' ? 'all' : 'security', autoRestart: !!autoRestart, maxRounds: 5 };
+  await verifyGuestIdentity(row);
   const r = await agentExec(path, ps(SETUP), 120_000, JSON.stringify({ script: UPDATE_SCRIPT, config: cfg }));
   if (!/started/.test(r.out)) throw new UpdateError(502, `The update task could not be started: ${(r.err || r.out || '').trim().split('\n').pop()}`);
 
-  const id = db.prepare(`INSERT INTO winupdates (vmid, user_id, run_id, scope, auto_restart, snapshot, state)
-    VALUES (?, ?, ?, ?, ?, ?, 'starting')`).run(row.vmid, row.user_id, runId, cfg.scope, cfg.autoRestart ? 1 : 0, snapName).lastInsertRowid;
+  const id = db.prepare(`INSERT INTO winupdates (vmid, user_id, run_id, scope, auto_restart, snapshot, guest_uid, guest_rtime, assignment_token, state)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'starting')`).run(row.vmid, row.user_id, runId, cfg.scope, cfg.autoRestart ? 1 : 0, snapName,
+    row.guest_uid, row.guest_rtime, row.assignment_token).lastInsertRowid;
   audit(req, row.vmid, 'winupdate_started', { scope: cfg.scope, snapshot: snapName, autoRestart: cfg.autoRestart });
   return publicRun(db.prepare('SELECT * FROM winupdates WHERE id = ?').get(id));
 }
@@ -263,8 +265,10 @@ export async function startUpdates(req, row, { scope = 'security', snapshot = tr
 export async function refreshRun(run, log) {
   const row = db.prepare('SELECT * FROM vms WHERE vmid = ?').get(run.vmid);
   if (!row) return;
-  const guest = (await clusterGuests(true)).get(run.vmid);
-  if (!guest || guest.status !== 'running') return;          // stopped/restarting: try again later
+  if (row.user_id !== run.user_id || !run.guest_uid || !run.assignment_token || row.assignment_token !== run.assignment_token
+      || row.guest_uid !== run.guest_uid || row.guest_rtime !== run.guest_rtime) return;
+  const guest = await verifyGuestIdentity(row);
+  if (guest.status !== 'running') return;          // stopped/restarting: try again later
   let s = null;
   try { s = parseJson((await agentExec(guestPath(guest), ps(STATUS), 30_000)).out); } catch { return; } // agent busy/booting
   if (!s || s.runId !== run.run_id) {
@@ -279,6 +283,7 @@ export async function refreshRun(run, log) {
   db.prepare('UPDATE winupdates SET state = ?, status_json = ? WHERE id = ?').run(state, JSON.stringify(s), run.id);
   if (FINAL.includes(state) && !run.finished_at) {
     db.prepare("UPDATE winupdates SET finished_at = datetime('now') WHERE id = ?").run(run.id);
+    await verifyGuestIdentity(row);
     await agentExec(guestPath(guest), ps(CLEANUP), 30_000).catch(() => {});
     const installed = Array.isArray(s.installed) ? s.installed.length : s.installed ? 1 : 0;
     audit({ account: { id: run.user_id }, ip: 'winupdate' }, run.vmid, state === 'done' ? 'winupdate_finished' : 'winupdate_failed',

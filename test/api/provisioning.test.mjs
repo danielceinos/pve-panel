@@ -79,11 +79,13 @@ test('reinstall keeps ID, size and MAC address, erases snapshots, re-applies iso
   await lena.post(`/api/vms/${db}/snapshots`, { name: 'before_reinstall' });
   await waitFor(async () => (await lena.get(`/api/vms/${db}/snapshots`)).json?.length, { what: 'snapshot' });
   const mac = macOf(db);
+  const identity = { uid: stack.mock.vms.get(db).uid, rtime: stack.mock.vms.get(db).rtime };
 
   const r = await lena.post(`/api/vms/${db}/reinstall`, { templateId: 9000, username: 'ops', password: 'a-brand-new-password' });
   assert.equal(r.status, 202, r.text);
   const v = await stack.serverSettled(lena, db);
   assert.equal(v.state, 'ready', v.error);
+  assert.notDeepEqual({ uid: stack.mock.vms.get(db).uid, rtime: stack.mock.vms.get(db).rtime }, identity);
   assert.equal(macOf(db), mac, 'same MAC, so DHCP gives the same address');
   assert.equal(cfg(db).ciuser, 'ops', 'new sign-in');
   assert.match(cfg(db).scsi0, /size=30G/, 'size kept');

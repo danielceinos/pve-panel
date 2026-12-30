@@ -11,7 +11,7 @@
 
 import { db } from './db.js';
 import { config } from './config.js';
-import { pve, waitTask, serial, locateGuest, guestPath, clusterGuests } from './pve.js';
+import { pve, waitTask, serial, verifyGuestIdentity, guestPath, clusterGuests } from './pve.js';
 
 const { zone, prefix, dns } = config.network;
 const ALL_CUSTOMERS = `${prefix}.0.0/16`;
@@ -238,14 +238,14 @@ export async function ensureEgressRules(path, net) {
 export async function reapplyIsolation(log) {
   if (!config.network.enabled) return;
   const rows = db.prepare(`
-    SELECT v.vmid, v.user_id FROM vms v
+    SELECT v.* FROM vms v
     JOIN networks n ON n.user_id = v.user_id
     WHERE v.created_by_customer = 1 AND v.state = 'ready'
   `).all();
   let updated = 0;
   for (const row of rows) {
     const net = networkOf(row.user_id);
-    const guest = await locateGuest(row.vmid).catch(() => null);
+    const guest = await verifyGuestIdentity(row).catch(() => null);
     if (!net || !guest) continue;
     try {
       const path = guestPath(guest);

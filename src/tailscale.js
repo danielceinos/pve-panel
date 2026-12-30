@@ -16,7 +16,7 @@
 import crypto from 'node:crypto';
 import { db, audit } from './db.js';
 import { config } from './config.js';
-import { pve, locateGuest, guestPath } from './pve.js';
+import { pve, verifyGuestIdentity, guestPath } from './pve.js';
 import { agentExec, AgentResultLost } from './agent.js';
 import { networkOf } from './network.js';
 
@@ -42,10 +42,11 @@ function osFamily(cfg) {
 }
 
 const row = (vmid) => db.prepare('SELECT * FROM tailscale WHERE vmid = ?').get(vmid);
-const setState = (vmid, fields) => {
+const setState = (vmid, fields, assignment = null) => {
   const keys = Object.keys(fields);
-  db.prepare(`UPDATE tailscale SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = datetime('now') WHERE vmid = ?`)
-    .run(...keys.map((k) => fields[k]), vmid);
+  db.prepare(`UPDATE tailscale SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = datetime('now') WHERE vmid = ?
+    ${assignment ? 'AND EXISTS (SELECT 1 FROM vms WHERE vms.vmid = tailscale.vmid AND vms.assignment_token = ?)' : ''}`)
+    .run(...keys.map((k) => fields[k]), vmid, ...(assignment ? [assignment] : []));
 };
 
 // ---- Commands per OS --------------------------------------------------------
@@ -149,7 +150,7 @@ async function serverContext(req, vmid) {
   const vm = db.prepare('SELECT * FROM vms WHERE vmid = ? AND user_id = ?').get(vmid, req.account.id);
   if (!vm) throw new TailscaleError(404, 'Server not found');
   if (vm.state !== 'ready') throw new TailscaleError(409, 'This server is not ready yet');
-  const guest = await locateGuest(vmid);
+  const guest = await verifyGuestIdentity(vm);
   const path = guestPath(guest);
   const cfg = await pve.get(`${path}/config`);
   return { vm, guest, path, os: osFamily(cfg), agentConfigured: /^1|enabled=1/.test(String(cfg.agent ?? '')) };
@@ -196,7 +197,7 @@ export async function connectTailscale(req, vmid, { authKey, mode, hostname }) {
   if (!HOSTNAME.test(hostname ?? '')) {
     throw new TailscaleError(400, 'Use lowercase letters, numbers and hyphens for the Tailscale name');
   }
-  const { guest, path, os } = await serverContext(req, vmid);
+  const { vm, guest, path, os } = await serverContext(req, vmid);
   if (guest.type === 'lxc') {
     throw new TailscaleError(400, 'Tailscale through the panel needs a VM. In a container, install Tailscale yourself '
       + '(your provider may need to allow /dev/net/tun).');
@@ -217,6 +218,8 @@ export async function connectTailscale(req, vmid, { authKey, mode, hostname }) {
       + '"QEMU Guest Agent" in the server options, or ask your provider.');
   }
 
+  await verifyGuestIdentity(vm);
+
   db.prepare(`
     INSERT INTO tailscale (vmid, user_id, mode, state, progress, error, hostname, ts_ip)
     VALUES (?, ?, ?, 'installing', 'Installing Tailscale', NULL, ?, NULL)
@@ -229,19 +232,22 @@ export async function connectTailscale(req, vmid, { authKey, mode, hostname }) {
   (async () => {
     try {
       const routes = mode === 'gateway' ? net.subnet : null;
+      await verifyGuestIdentity(vm);
       if (os === 'windows') await installWindows(path); else await installLinux(path, mode === 'gateway');
-      setState(vmid, { progress: 'Connecting to your tailnet' });
+      await verifyGuestIdentity(vm);
+      setState(vmid, { progress: 'Connecting to your tailnet' }, vm.assignment_token);
       const up = os === 'windows' ? await upWindows(path, authKey, hostname) : await upLinux(path, authKey, hostname, routes);
+      await verifyGuestIdentity(vm);
       const live = await liveStatus(path, os).catch(() => null);
       if (up === 'unknown' && live?.backend !== 'Running') {
         // The agent lost the result and Tailscale isn't running: it didn't connect.
         throw new TailscaleError(502, 'Tailscale did not connect (the guest agent lost the answer and Tailscale is not '
           + 'running). Create a new auth key and try again; the old key may already be used.');
       }
-      setState(vmid, { state: 'connected', progress: null, ts_ip: live?.ip ?? null });
+      setState(vmid, { state: 'connected', progress: null, ts_ip: live?.ip ?? null }, vm.assignment_token);
       audit(actor, vmid, 'tailscale_connected', { mode, ip: live?.ip ?? null });
     } catch (err) {
-      setState(vmid, { state: 'failed', progress: null, error: String(err.message).slice(0, 500) });
+      setState(vmid, { state: 'failed', progress: null, error: String(err.message).slice(0, 500) }, vm.assignment_token);
       audit(actor, vmid, 'tailscale_connect_failed', { error: err.message });
     }
   })();
@@ -285,6 +291,7 @@ export async function disconnectTailscale(req, vmid) {
   const r = row(vmid);
   if (!r || r.user_id !== req.account.id) throw new TailscaleError(404, 'This server is not connected to Tailscale');
   if (r.state === 'failed') {
+    await serverContext(req, vmid);
     db.prepare('DELETE FROM tailscale WHERE vmid = ?').run(vmid);
     return { removedFromTailnet: true };
   }
