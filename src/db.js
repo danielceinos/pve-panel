@@ -366,11 +366,14 @@ db.exec(`
 `);
 
 // Backups (Proxmox Backup Server through the Proxmox VE API).
-// assigned_at: since when the server belongs to its current customer. Customers
-// only see backups made after it, so a reused VMID or a reassigned server never
-// shows the previous owner's backups. Kept current by triggers on every insert
+// assigned_at: since when the server belongs to its current customer (kept for
+// display and for migrating old records). assignment_id: a random generation
+// token for the current assignment, changed on every owner change. Backup rows
+// carry the assignment_id they were made under; visibility requires that exact
+// generation, not just a timestamp. Kept current by triggers on every insert
 // and owner change (admin interface, CLI, self-service creation).
 addColumn('vms', 'assigned_at', 'TEXT');
+addColumn('vms', 'assignment_id', 'TEXT');
 addColumn('users', 'max_backups', 'INTEGER');               // per server; NULL = default from the settings
 db.exec(`
   UPDATE vms SET assigned_at = COALESCE(
@@ -378,19 +381,29 @@ db.exec(`
       WHERE a.vmid = vms.vmid AND a.action IN ('server_create_started', 'admin_vm_assign')),
     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
   WHERE assigned_at IS NULL;
+  UPDATE vms SET assignment_id = lower(hex(randomblob(16))) WHERE assignment_id IS NULL;
   CREATE TRIGGER IF NOT EXISTS vms_assigned_on_insert AFTER INSERT ON vms WHEN NEW.assigned_at IS NULL
   BEGIN UPDATE vms SET assigned_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE vmid = NEW.vmid; END;
   CREATE TRIGGER IF NOT EXISTS vms_assigned_on_owner AFTER UPDATE OF user_id ON vms WHEN NEW.user_id IS NOT OLD.user_id
   BEGIN UPDATE vms SET assigned_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE vmid = NEW.vmid; END;
+  CREATE TRIGGER IF NOT EXISTS vms_assignment_on_insert AFTER INSERT ON vms WHEN NEW.assignment_id IS NULL
+  BEGIN UPDATE vms SET assignment_id = lower(hex(randomblob(16))) WHERE vmid = NEW.vmid; END;
+  CREATE TRIGGER IF NOT EXISTS vms_assignment_on_owner AFTER UPDATE OF user_id ON vms WHEN NEW.user_id IS NOT OLD.user_id
+  BEGIN UPDATE vms SET assignment_id = lower(hex(randomblob(16))) WHERE vmid = NEW.vmid; END;
 
   -- Backups made through the panel (customers may delete these; schedules rotate them)
   CREATE TABLE IF NOT EXISTS backups (
-    volid      TEXT PRIMARY KEY,                 -- e.g. pbs:backup/vm/101/2026-10-30T19:00:00Z
-    vmid       INTEGER NOT NULL,
-    user_id    INTEGER NOT NULL,
-    storage    TEXT NOT NULL,
-    kind       TEXT NOT NULL,                    -- manual | scheduled | before-restore
-    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    volid         TEXT PRIMARY KEY,              -- e.g. pbs:backup/vm/101/2026-10-30T19:00:00Z
+    vmid          INTEGER NOT NULL,
+    user_id       INTEGER NOT NULL,
+    storage       TEXT NOT NULL,
+    kind          TEXT NOT NULL,                 -- manual | scheduled | before-restore
+    created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    assignment_id TEXT,                          -- vms.assignment_id when recorded (NULL = untrusted/legacy)
+    provenance    TEXT,                          -- panel-job-v1 | NULL
+    marker        TEXT,                          -- CSPRNG marker embedded in the backup notes
+    ctime         INTEGER,                       -- volume ctime when recorded (fingerprint)
+    size          INTEGER                        -- volume size when recorded (fingerprint)
   );
   CREATE INDEX IF NOT EXISTS backups_vm ON backups(vmid);
 
@@ -407,6 +420,7 @@ db.exec(`
     upid        TEXT,
     node        TEXT,
     volid       TEXT,
+    marker      TEXT,                            -- CSPRNG job marker for panel-created backup provenance
     error       TEXT,
     started_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     finished_at TEXT
@@ -428,6 +442,17 @@ db.exec(`
   );
 `);
 
+// Existing backups tables from older releases need the provenance columns.
+addColumn('backups', 'assignment_id', 'TEXT');
+addColumn('backups', 'provenance', 'TEXT');
+addColumn('backups', 'marker', 'TEXT');
+addColumn('backups', 'ctime', 'INTEGER');
+addColumn('backups', 'size', 'INTEGER');
+addColumn('backup_jobs', 'marker', 'TEXT');
+addColumn('backup_jobs', 'assignment_id', 'TEXT');
+addColumn('backup_jobs', 'backup_storage', 'TEXT');
+// Legacy rows have no verifiable volume provenance and remain hidden. Never
+// infer or re-link them from timestamps, including on later restarts.
 // Container images (LXC templates, e.g. local:vztmpl/debian-13-standard_….tar.zst)
 // customers can create containers from. A file on a node-local storage exists
 // per node, so the node is part of the key.

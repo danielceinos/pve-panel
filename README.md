@@ -863,8 +863,8 @@ Daily/weekly ─┴─ queue ─ vzdump ─ PBS ─┤
 - **Back up now**, **automatic daily/weekly backups** with rotation, **restore**, **delete**
 - **Browse files** in a backup and download them — straight from the browser (needs PBS)
 - limits per server (default and per customer); restores are checked against the customer's plan
-- backup access must be checked after reassignment and VM ID reuse; keep backups of uncertain ownership available only to administrators
-- your own Proxmox backup jobs are shown as *By your provider* (restorable, not deletable)
+- **privacy:** customers see only panel backups verified for their current server assignment
+- provider backups and older backups without verifiable attribution stay provider-only
 - the panel uses the Proxmox API only; it never holds PBS credentials
 - for production, keep independent copies of customer backups (retention/immutability, offsite) and consider **Keep backups of deleted servers**; the default removes panel-made backups with the server. The panel database needs its own separate backup (see [Production hardening](https://sebastianflint.github.io/pve-panel/docs/security/production-hardening))
 

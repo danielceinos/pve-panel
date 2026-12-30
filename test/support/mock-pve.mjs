@@ -75,6 +75,7 @@ export async function startMockPve({ port = 0 } = {}) {
   // ---- Simulated backup storage ("pbs" = Proxmox Backup Server, "local" = directory) ----
   // backups: volid -> { volid, storage, vmid, ctime, size, notes, protected, cfg, fwRules, fwOptions }
   const backups = new Map();
+  const backupControl = { omitNotes: false, extraArchive: false };
   let lastCtime = 0;
   const b64 = (s) => Buffer.from(s).toString('base64');
   const unb64 = (s) => Buffer.from(String(s ?? ''), 'base64').toString('utf8');
@@ -210,13 +211,20 @@ export async function startMockPve({ port = 0 } = {}) {
       if (!vm) return send(res, null, 500, `unable to find VM ${vmid}`);
       if (!['pbs', 'local'].includes(b.storage)) return send(res, null, 500, `storage '${b.storage}' does not exist`);
       log('VZDUMP', vmid, JSON.stringify(b));
-      return send(res, task('vzdump', vmid, 1200, () => {
+      const options = { ...backupControl };
+      backupControl.omitNotes = false; backupControl.extraArchive = false;
+      let upid;
+      upid = task('vzdump', vmid, 1200, () => {
         const ctime = Math.max(Math.floor(Date.now() / 1000), lastCtime + 1); lastCtime = ctime;
         const stamp = new Date(ctime * 1000).toISOString().replace(/\.\d+Z$/, 'Z');
         const volid = b.storage === 'pbs' ? `pbs:backup/vm/${vmid}/${stamp}` : `local:backup/vzdump-qemu-${vmid}-${stamp.replace(/[-:]/g, '_')}.vma.zst`;
-        backups.set(volid, { volid, storage: b.storage, vmid, ctime, size: 1_234_567_890, notes: String(b['notes-template'] ?? '').replace('{{guestname}}', vm.name),
+        backups.set(volid, { volid, storage: b.storage, vmid, ctime, size: 1_234_567_890, notes: options.omitNotes ? '' : String(b['notes-template'] ?? '').replace('{{guestname}}', vm.name),
           protected: 0, cfg: JSON.parse(JSON.stringify(vm.cfg)), fwRules: JSON.parse(JSON.stringify(vm.fwRules ?? [])), fwOptions: { ...(vm.fwOptions ?? {}) } });
-      }));
+        const target = b.storage === 'pbs' ? `vm/${vmid}/${stamp}` : `/var/lib/vz/dump/${volid.split('/').pop()}`;
+        tasks.get(upid).lines = [{ n: 1, t: `INFO: creating ${b.storage === 'pbs' ? 'Proxmox Backup Server' : 'vzdump'} archive '${target}'` }];
+        if (options.extraArchive) tasks.get(upid).lines.push({ n: 2, t: `INFO: creating Proxmox Backup Server archive 'vm/${vmid}/other'` });
+      });
+      return send(res, upid);
     }
     if (/^\/nodes\/[^/]+\/vzdump\/extractconfig$/.test(p)) {
       const bk = backups.get(u.searchParams.get('volume')); if (!bk) return send(res, null, 500, 'volume does not exist');
@@ -303,6 +311,10 @@ export async function startMockPve({ port = 0 } = {}) {
     const snd = p.match(/^\/cluster\/sdn\/vnets\/([^/]+)\/subnets\/(.+)$/);
     if (snd && req.method==='DELETE') { const id = decodeURIComponent(snd[2]); sdn.subnets.set(snd[1], (sdn.subnets.get(snd[1]) ?? []).filter(x=>x.subnet!==id)); log('SDN SUBNET DELETE', snd[1], id); sdn.pending++; return send(res,null); }
     if (p === '/cluster/sdn' && req.method==='PUT') { log('SDN APPLY pending', sdn.pending); sdn.pending=0; return send(res, task('reloadnetworkall', 0, 800)); }
+    const taskLog = p.match(/\/tasks\/(.+)\/log$/);
+    if (taskLog) { const x = tasks.get(decodeURIComponent(taskLog[1])); if (!x) return send(res, null, 404);
+      const start = Number(u.searchParams.get('start') || 0); const limit = Number(u.searchParams.get('limit') || 50);
+      return send(res, (x.lines ?? []).slice(start, start + limit)); }
     const t = p.match(/\/tasks\/(.+)\/status$/);
     if (t) { const x = tasks.get(decodeURIComponent(t[1])); if (!x) return send(res,null,404);
       if (Date.now() > x.done) { if (!x.fired) { x.fired=true; x.then(); } return send(res,{status:'stopped',exitstatus:x.exit||'OK'}); } return send(res,{status:'running'}); }
@@ -445,7 +457,7 @@ export async function startMockPve({ port = 0 } = {}) {
   return {
     url: `http://127.0.0.1:${actualPort}`,
     port: actualPort,
-    vms, sdn, gwFiles, destroyed, perms, cluster, storageStatus, backups, ctImages, ctCreates,
+    vms, sdn, gwFiles, destroyed, perms, cluster, storageStatus, backups, backupControl, ctImages, ctCreates,
     /** GET a control endpoint, e.g. control('/__lose/104/1') */
     control: (p) => fetch(`http://127.0.0.1:${actualPort}/api2/json${p}`, {
       headers: { authorization: 'PVEAPIToken=panel@pve!panel=x' },
