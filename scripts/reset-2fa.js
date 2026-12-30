@@ -4,6 +4,7 @@
 // Usage: npm run user:reset-2fa -- <email>
 import { db } from '../src/db.js';
 import { reset } from '../src/totp.js';
+import { revokeAllTokens } from '../src/mcpTokens.js';
 
 const email = process.argv[2];
 if (!email) {
@@ -15,8 +16,18 @@ if (!user) {
   console.error(`No user with email ${email}`);
   process.exit(1);
 }
-reset(user.id);
-db.prepare("INSERT INTO audit_log (user_id, action, detail, ip) VALUES (?, 'cli_twofa_reset', ?, 'cli')")
-  .run(user.id, JSON.stringify({ email }));
+db.exec('BEGIN IMMEDIATE');
+try {
+  reset(user.id);
+  const revoked = revokeAllTokens(user.id);
+  if (revoked.length) db.prepare("INSERT INTO audit_log (user_id, action, detail, ip) VALUES (?, 'mcp_tokens_revoked', ?, 'cli')")
+    .run(user.id, JSON.stringify({ reason: 'twofa_reset', count: revoked.length }));
+  db.prepare("INSERT INTO audit_log (user_id, action, detail, ip) VALUES (?, 'cli_twofa_reset', ?, 'cli')")
+    .run(user.id, JSON.stringify({ email }));
+  db.exec('COMMIT');
+} catch (err) {
+  db.exec('ROLLBACK');
+  throw err;
+}
 console.log(`Two-factor authentication removed for ${email}.`
   + (user.totp_required ? ' It is required for this account, so it will be set up again at the next sign-in.' : ''));

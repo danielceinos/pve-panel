@@ -23,12 +23,34 @@ import { backupSettings, saveBackupSettings, backupStorages } from '../backups.j
 import { containerImages, containerStorages, forgetImageCache } from '../containers.js';
 import { networkOf, allNetworks } from '../network.js';
 import { adminOverview, removeDevice, syncGateway } from '../vpn.js';
+import { listTokens, revokeToken, revokeAllTokens } from '../mcpTokens.js';
 import { config } from '../config.js';
 
 const PASSWORD = { type: 'string', minLength: 12, maxLength: 200 };
 
 function badRequest(reply, error) {
   return reply.code(400).send({ error });
+}
+
+function revokeUserMcpTokens(req, user, reason) {
+  const removed = revokeAllTokens(user.id);
+  if (removed.length) {
+    audit(req, null, 'admin_mcp_tokens_revoked', { email: user.email, reason, count: removed.length });
+  }
+  return removed.length;
+}
+
+// Keep a security change and its token revocation together if the process stops.
+function securityChange(req, user, reason, change) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    change();
+    revokeUserMcpTokens(req, user, reason);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 }
 
 export default async function adminRoutes(app) {
@@ -45,6 +67,7 @@ export default async function adminRoutes(app) {
              u.totp_enabled AS totpEnabled, u.totp_required AS totpRequired,
              u.oidc_issuer AS ssoIssuer, u.oidc_subject IS NOT NULL AS ssoLinked,
              (SELECT COUNT(*) FROM passkeys p WHERE p.user_id = u.id) AS passkeyCount,
+             (SELECT COUNT(*) FROM mcp_tokens mt WHERE mt.user_id = u.id) AS mcpTokenCount,
              u.expiry_mode AS expiryMode, u.expiry_days AS expiryDays, u.expiry_date AS expiryDate,
              u.expiry_self_extend AS expirySelfExtend, u.max_backups AS maxBackups,
              u.password_set, u.invite_token_hash, u.invite_expires, u.invited_at,
@@ -196,21 +219,30 @@ export default async function adminRoutes(app) {
     }
     if (password) {
       const hash = await bcrypt.hash(password, 12);
-      db.prepare(`UPDATE users SET password_hash = ?, password_set = 1, invite_token_hash = NULL, invite_expires = NULL
-                  WHERE id = ?`).run(hash, id);
-      audit(req, null, 'admin_password_reset', { email: user.email });
+      securityChange(req, user, 'password_reset', () => {
+        db.prepare(`UPDATE users SET password_hash = ?, password_set = 1, invite_token_hash = NULL, invite_expires = NULL
+                    WHERE id = ?`).run(hash, id);
+        audit(req, null, 'admin_password_reset', { email: user.email });
+      });
     }
     if (typeof isAdmin === 'boolean') {
-      db.prepare('UPDATE users SET is_admin = ? WHERE id = ?').run(isAdmin ? 1 : 0, id);
-      audit(req, null, isAdmin ? 'admin_grant' : 'admin_revoke', { email: user.email });
+      const changed = !!user.is_admin !== isAdmin;
+      const update = () => {
+        db.prepare('UPDATE users SET is_admin = ? WHERE id = ?').run(isAdmin ? 1 : 0, id);
+        audit(req, null, isAdmin ? 'admin_grant' : 'admin_revoke', { email: user.email });
+      };
+      if (changed) securityChange(req, user, 'admin_rights_changed', update); else update();
     }
     if ('maxBackups' in req.body) {
       db.prepare('UPDATE users SET max_backups = ? WHERE id = ?').run(req.body.maxBackups, id);
       audit(req, null, 'admin_backup_limit', { email: user.email, maxBackups: req.body.maxBackups });
     }
     if (typeof req.body.totpRequired === 'boolean') {
-      db.prepare('UPDATE users SET totp_required = ? WHERE id = ?').run(req.body.totpRequired ? 1 : 0, id);
-      audit(req, null, req.body.totpRequired ? 'admin_twofa_require' : 'admin_twofa_unrequire', { email: user.email });
+      const update = () => {
+        db.prepare('UPDATE users SET totp_required = ? WHERE id = ?').run(req.body.totpRequired ? 1 : 0, id);
+        audit(req, null, req.body.totpRequired ? 'admin_twofa_require' : 'admin_twofa_unrequire', { email: user.email });
+      };
+      if (req.body.totpRequired && !user.totp_required) securityChange(req, user, 'twofa_required', update); else update();
     }
     if ('expiryMode' in req.body || 'expirySelfExtend' in req.body) {
       const mode = 'expiryMode' in req.body ? req.body.expiryMode : user.expiry_mode;
@@ -227,19 +259,25 @@ export default async function adminRoutes(app) {
       audit(req, null, 'admin_expiry_rule', { email: user.email, mode: mode ?? 'none', days: req.body.expiryDays, date: req.body.expiryDate });
     }
     if (req.body.removePasskeys) {
-      const n = deleteAllPasskeys(id);   // lost device: the user signs in another way and adds new ones
-      audit(req, null, 'admin_passkeys_removed', { email: user.email, count: n });
+      securityChange(req, user, 'passkeys_removed', () => {
+        const n = deleteAllPasskeys(id);   // lost device: the user signs in another way and adds new ones
+        audit(req, null, 'admin_passkeys_removed', { email: user.email, count: n });
+      });
     }
     if (req.body.unlinkSso) {
       // The next single sign-on links again by verified email (or is refused).
-      db.prepare('UPDATE users SET oidc_issuer = NULL, oidc_subject = NULL WHERE id = ?').run(id);
-      audit(req, null, 'admin_sso_unlink', { email: user.email });
+      securityChange(req, user, 'sso_unlinked', () => {
+        db.prepare('UPDATE users SET oidc_issuer = NULL, oidc_subject = NULL WHERE id = ?').run(id);
+        audit(req, null, 'admin_sso_unlink', { email: user.email });
+      });
     }
     if (req.body.resetTotp) {
       // Lost phone and recovery codes: 2FA is removed; if required, the user
       // sets it up again at the next sign-in.
-      totp.reset(id);
-      audit(req, null, 'admin_twofa_reset', { email: user.email });
+      securityChange(req, user, 'twofa_reset', () => {
+        totp.reset(id);
+        audit(req, null, 'admin_twofa_reset', { email: user.email });
+      });
     }
 
     const limitFields = {
@@ -274,6 +312,47 @@ export default async function adminRoutes(app) {
       keepNetwork: req.query.keepNetwork === 'true',
     });
     return reply.code(202).send({ started: true });
+  });
+
+  // Browser requests to these sensitive routes must come from the admin origin.
+  // Non-browser API clients may omit Origin; admin authentication still applies.
+  async function requireAdminOrigin(req, reply) {
+    if (req.headers.origin && req.headers.origin !== new URL(`${req.protocol}://${req.host}`).origin) {
+      return reply.code(403).send({ error: 'Request must come from the admin origin' });
+    }
+  }
+
+  // ---- MCP tokens (per user) ---------------------------------------------
+  // Admin-origin routes only (the preHandler above requires an admin session).
+  app.get('/api/admin/users/:id/mcp-tokens', { preHandler: requireAdminOrigin }, async (req, reply) => {
+    const id = Number(req.params.id);
+    const user = db.prepare('SELECT id, email FROM users WHERE id = ?').get(id);
+    if (!user) return reply.code(404).send({ error: 'User not found' });
+    return reply.header('Cache-Control', 'no-store').send({ tokens: listTokens(id) });
+  });
+
+  app.delete('/api/admin/users/:id/mcp-tokens/:tokenId', { preHandler: requireAdminOrigin }, async (req, reply) => {
+    const id = Number(req.params.id);
+    const tokenId = Number(req.params.tokenId);
+    const user = db.prepare('SELECT id, email FROM users WHERE id = ?').get(id);
+    if (!user) return reply.code(404).send({ error: 'User not found' });
+    const removed = Number.isInteger(tokenId) ? revokeToken(id, tokenId) : null;
+    if (!removed) return reply.code(404).send({ error: 'Token not found' });
+    audit(req, null, 'admin_mcp_token_revoked', {
+      email: user.email, tokenId: removed.id, name: removed.name, prefix: removed.prefix, scope: removed.scope,
+    });
+    return reply.code(204).send();
+  });
+
+  app.delete('/api/admin/users/:id/mcp-tokens', { preHandler: requireAdminOrigin }, async (req, reply) => {
+    const id = Number(req.params.id);
+    const user = db.prepare('SELECT id, email FROM users WHERE id = ?').get(id);
+    if (!user) return reply.code(404).send({ error: 'User not found' });
+    const removed = revokeAllTokens(id);
+    if (removed.length) {
+      audit(req, null, 'admin_mcp_tokens_revoked', { email: user.email, reason: 'admin_revoke_all', count: removed.length });
+    }
+    return { revoked: removed.length };
   });
 
   // ---- Server assignments ---------------------------------------------

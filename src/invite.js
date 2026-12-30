@@ -9,6 +9,7 @@ import bcrypt from 'bcryptjs';
 import { db, audit } from './db.js';
 import { config } from './config.js';
 import { emailSettings, sendMail, invitationMessage } from './mail.js';
+import { revokeAllTokens } from './mcpTokens.js';
 
 export const INVITE_HOURS = 72;
 const hash = (t) => crypto.createHash('sha256').update(t).digest('hex');
@@ -75,10 +76,23 @@ export async function acceptInvitation(req, token, password) {
   if (!r) throw Object.assign(new Error('This link is not valid. Ask for a new invitation.'), { statusCode: 400, expose: true });
   if (r.expired) throw Object.assign(new Error('This link has expired. Ask for a new invitation.'), { statusCode: 400, expose: true });
   const hashPw = await bcrypt.hash(password, 12);
-  db.prepare(`
-    UPDATE users SET password_hash = ?, password_set = 1, invite_token_hash = NULL, invite_expires = NULL
-    WHERE id = ?`).run(hashPw, r.user.id);
-  audit({ account: r.user, ip: req.ip }, null, 'invite_accepted', { email: r.user.email });
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const updated = db.prepare(`
+      UPDATE users SET password_hash = ?, password_set = 1, invite_token_hash = NULL, invite_expires = NULL
+      WHERE id = ? AND invite_token_hash = ? AND datetime(invite_expires) > datetime('now') AND deleting = 0
+    `).run(hashPw, r.user.id, hash(token));
+    if (!updated.changes) throw Object.assign(new Error('This link is not valid. Ask for a new invitation.'), { statusCode: 400, expose: true });
+    audit({ account: r.user, ip: req.ip }, null, 'invite_accepted', { email: r.user.email });
+    const revoked = revokeAllTokens(r.user.id);
+    if (revoked.length) {
+      audit({ account: r.user, ip: req.ip }, null, 'mcp_tokens_revoked', { reason: 'password_set', count: revoked.length });
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
   return { email: r.user.email };
 }
 

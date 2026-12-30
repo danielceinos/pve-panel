@@ -27,10 +27,14 @@ Customer endpoints (session required):
 | GET/POST/DELETE | `/api/vms/:vmid/tailscale` | Tailscale status / connect (auth key, mode, name) / disconnect |
 | POST | `/api/auth/2fa/verify`, `/api/auth/2fa/setup`, `/api/auth/2fa/activate` | Second sign-in step: code, or forced setup |
 | GET/POST | `/api/account/2fa`, `…/setup`, `…/activate`, `…/disable`, `…/recovery-codes` | Manage your own 2FA |
-| GET/POST | `/api/account/mcp-tokens` | List or create MCP tokens (the token is returned once) |
+| GET/POST | `/api/account/mcp-tokens` | List or create MCP tokens (enabled only with `MCP_ENABLED=true`; secret returned once) |
 | DELETE | `/api/account/mcp-tokens/:id` | Revoke an MCP token |
 
-MCP endpoint (personal token required, `Authorization: Bearer <token>`):
+Token creation accepts `{ "name": "client", "password": "…", "scope": "read", "expiresInDays": 7 }`.
+The password is always required. `scope` defaults to `read`; `write` must be explicitly
+selected. `expiresInDays` defaults to the configured maximum (30 by default, at most 90).
+
+MCP endpoint (when enabled; personal token required, `Authorization: Bearer <token>`):
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -45,3 +49,5 @@ Admin endpoints (admin port, admin session required): `GET/POST /api/admin/users
 `DELETE /api/admin/vpn/devices/:id`, `POST /api/admin/vpn/sync`, `GET /api/admin/audit`,
 `GET /api/admin/setup-check` (last result), `POST /api/admin/setup-check/run`,
 `PUT /api/admin/setup-check/settings`.
+
+Admin MCP token management (admin portal and session): `GET /api/admin/users/:id/mcp-tokens`, `DELETE /api/admin/users/:id/mcp-tokens/:tokenId`, and `DELETE /api/admin/users/:id/mcp-tokens` (revoke all). Browser requests with an Origin must match the admin origin.

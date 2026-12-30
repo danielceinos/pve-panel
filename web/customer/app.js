@@ -1891,7 +1891,7 @@ function openAccount() {
     </div>`;
   renderSecurity($('#security'), { email: state.me.email });
   renderPasskeys($('#passkeys'));
-  renderMcpTokens($('#mcp'));
+  if (state.account.mcpEnabled) renderMcpTokens($('#mcp'));
 }
 $('#nav-account').addEventListener('click', openAccount);
 

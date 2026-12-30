@@ -84,6 +84,17 @@ export const config = {
   },
   // Show the panel version to signed-in customers (sidebar + Account page)
   showVersionToCustomers: process.env.SHOW_VERSION_TO_CUSTOMERS !== 'false',
+  // MCP (Model Context Protocol) access for customers. Off by default: an
+  // operator has to opt in, and tokens are bounded in lifetime.
+  mcp: (() => {
+    const raw = Number(process.env.MCP_TOKEN_TTL_DAYS || 30);
+    const tokenTtlDays = Number.isFinite(raw) ? Math.min(90, Math.max(1, Math.floor(raw))) : 30;
+    return {
+      enabled: process.env.MCP_ENABLED === 'true',
+      tokenTtlDays,
+      maxBatch: 20,
+    };
+  })(),
   // Customers can connect servers to their own Tailscale account (guest agent)
   tailscale: {
     enabled: process.env.TAILSCALE_ENABLED === 'true',

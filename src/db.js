@@ -182,7 +182,8 @@ db.exec(`
 `);
 
 // Personal access tokens for MCP clients. Only the SHA-256 hash is stored;
-// the token itself is shown once when it is created.
+// the token itself is shown once when it is created. Tokens are always
+// read-only or write-scoped and have a bounded expiry.
 db.exec(`
   CREATE TABLE IF NOT EXISTS mcp_tokens (
     id           INTEGER PRIMARY KEY,
@@ -190,11 +191,19 @@ db.exec(`
     name         TEXT NOT NULL,
     token_hash   TEXT UNIQUE NOT NULL,
     token_prefix TEXT NOT NULL,
+    scope        TEXT NOT NULL DEFAULT 'read' CHECK (scope IN ('read', 'write')),
     created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    expires_at   TEXT NOT NULL,
     last_used_at TEXT
   );
   CREATE INDEX IF NOT EXISTS mcp_tokens_user ON mcp_tokens(user_id);
 `);
+// Legacy tokens had unrestricted access and no expiration. Revoke them rather
+// than silently granting a new scope or extending their lifetime. Re-running
+// this is safe if a migration was interrupted between the ALTER statements.
+addColumn('mcp_tokens', 'scope', "TEXT NOT NULL DEFAULT 'read'");
+addColumn('mcp_tokens', 'expires_at', 'TEXT');
+db.exec("DELETE FROM mcp_tokens WHERE expires_at IS NULL OR datetime(expires_at) IS NULL OR datetime(expires_at) <= datetime('now')");
 
 // Expiry (opt-in per customer): servers are reminded, stopped at expiry, kept for
 // a grace period, then deleted (customer-created servers only).

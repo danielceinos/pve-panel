@@ -13,10 +13,13 @@ sidebar_position: 1
 - **Sessions:** httpOnly, `SameSite=Strict` JWT cookie; the user is re-read from the
   database on every request so deleted accounts lose access immediately.
 - **MCP tokens:** personal bearer tokens for `/mcp` are random 256-bit values. Only their
-  SHA-256 hash is stored, the secret is shown once, and revocation takes effect on the
-  next request. Creating one needs a recent sign-in or the password. Each tool call acts
-  as the token owner through the normal customer API, so ownership checks, plan limits
-  and audit logging apply; the admin API is not exposed. Tokens are deleted with the
-  account.
+  SHA-256 hash is stored and the secret is shown once. MCP is disabled by default;
+  enabling it requires `MCP_ENABLED=true`. Tokens expire within 1–90 days (30 by
+  default), and are read-only unless write access is explicitly selected. Creating one
+  requires a customer session and password confirmation. Revocation stops new requests
+  and remaining batch messages, but not work already started. Each tool call acts as
+  the token owner through the normal customer API; the admin API is not exposed.
+  Password resets and account security resets revoke tokens. Legacy non-expiring
+  tokens are revoked during migration.
 - **Rate limits** on sign-in, power actions, snapshots, console and MCP.
 - **Audit log** of every sign-in and action, readable at `/api/admin/audit`.

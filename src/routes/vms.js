@@ -169,7 +169,8 @@ export default async function vmRoutes(app) {
     // Version number only; commit, build date and update status stay admin-only.
     const panelVersion = config.showVersionToCustomers ? versionInfo.version : null;
     const backups = backupsAvailableFor(a.id);
-    if (!a.can_create) return { canCreate: false, network, vpn, tailscale, panelVersion, backups };
+    const mcpEnabled = config.mcp.enabled;
+    if (!a.can_create) return { canCreate: false, network, vpn, tailscale, panelVersion, backups, mcpEnabled };
     return {
       canCreate: true,
       limits: limitsOf(a),
@@ -180,6 +181,7 @@ export default async function vmRoutes(app) {
       tailscale,
       panelVersion,
       backups,
+      mcpEnabled,
     };
   });
 

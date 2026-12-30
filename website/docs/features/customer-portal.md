@@ -44,6 +44,6 @@ See [WireGuard VPN](../networking/wireguard-vpn.md).
 
 ## Account
 
-Customers manage their two-factor authentication, passkeys and MCP access tokens, and see
+Customers manage their two-factor authentication and passkeys, and, when enabled by the operator, MCP access tokens. They see
 the panel version under **Account** (the email at the bottom of the sidebar). See
 [MCP access](mcp.md) for connecting AI assistants.
