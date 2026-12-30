@@ -21,6 +21,7 @@ curl -L -o .env https://raw.githubusercontent.com/sebastianflint/pve-panel/main/
 Edit `.env` and set at least:
 
 ```ini
+# must be https://; the Proxmox certificate is always verified
 PVE_URL=https://pve.example.com:8006
 PVE_TOKEN_ID=panel@pve!panel
 PVE_TOKEN_SECRET=your-token-secret

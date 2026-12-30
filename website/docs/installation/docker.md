@@ -30,8 +30,12 @@ docker compose exec panel npm run user:create -- admin@example.com 'a-long-passw
   Encrypt certificate and forwards to the panel, including the console's
   WebSockets. Set `COOKIE_SECURE=true` and `PANEL_PUBLIC_URL=https://panel.example.com`,
   and remove the `3000:3000` line so the panel is only reachable through Caddy.
-- **Proxmox CA:** mount your `pve-root-ca.pem` (see the commented line in
-  `docker-compose.yml`) and set `PVE_CA_FILE=/app/certs/pve-root-ca.pem`.
+- **Proxmox TLS:** `PVE_URL` must use `https://` and certificates are always
+  verified in the container (`NODE_ENV=production`). Use a trusted Proxmox
+  certificate, or mount your `pve-root-ca.pem` (see the commented line in
+  `docker-compose.yml`) and set `PVE_CA_FILE=/app/certs/pve-root-ca.pem`. The
+  same CA is used for the API and the console WebSocket; redirects are not
+  followed. Plain `http://` and `PVE_VERIFY_TLS=false` are refused.
 - **Updating:** `docker compose up -d --build` after replacing the files; the
   database is migrated at start, the volume keeps everything.
 - **Networking:** the container needs outbound access to the Proxmox API (8006)

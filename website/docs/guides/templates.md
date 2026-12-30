@@ -79,7 +79,9 @@ Keep template disks small; customers choose the final size and the panel grows
 the disk after cloning. Servers are full clones on the template's node.
 
 For TLS, either give Proxmox a trusted certificate or copy `/etc/pve/pve-root-ca.pem`
-to the panel host and set `PVE_CA_FILE`. Avoid `PVE_VERIFY_TLS=false` outside development.
+to the panel host and set `PVE_CA_FILE`. `PVE_URL` must use `https://`; plain
+`http://` and `PVE_VERIFY_TLS=false` are refused outside explicit development/test
+mode (`NODE_ENV` plus `PVE_ALLOW_INSECURE=true`).
 
 ## Container images (LXC)
 
