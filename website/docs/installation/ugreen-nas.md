@@ -12,7 +12,9 @@ into `/volume1/docker/pve-panel` and do steps 3 to 5 below;
 nothing is built on the NAS. The steps below describe building on the NAS instead.
 
 1. **Prepare `.env` on your PC:** copy `example.env` to `.env` and fill in the
-   Proxmox settings and `JWT_SECRET`. For the first start add
+   Proxmox settings and a long random `JWT_SECRET` (generate it with
+   `openssl rand -base64 48`; the panel refuses short or placeholder values).
+   For the first start add
    `INITIAL_ADMIN_EMAIL` and `INITIAL_ADMIN_PASSWORD` (at least 12 characters):
    the panel creates that administrator on first start if no accounts exist.
    While testing over plain `http://<nas-ip>:3000`, set `COOKIE_SECURE=false`.

@@ -13,8 +13,13 @@ The Docker image already contains a fixed version.
 
 ```bash
 npm install
-cp example.env .env     # then fill in PVE_URL, PVE_TOKEN_ID, PVE_TOKEN_SECRET, JWT_SECRET
+cp example.env .env     # then fill in PVE_URL, PVE_TOKEN_ID, PVE_TOKEN_SECRET and JWT_SECRET
 ```
+
+Generate `JWT_SECRET` with `openssl rand -base64 48` (at least 32 characters;
+the panel refuses to start with an empty, short or placeholder value).
+Changing `JWT_SECRET` later signs everyone out and makes stored two-factor and
+SMTP secrets unreadable, so set those up again afterwards.
 
 Create the first administrator on the command line:
 

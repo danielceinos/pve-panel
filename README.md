@@ -343,14 +343,19 @@ npm install
 cp example.env .env
 ```
 
-Configure at minimum:
+Generate `JWT_SECRET` with `openssl rand -base64 48`, then configure at minimum:
 
 ```env
 PVE_URL=https://pve.example.com:8006
 PVE_TOKEN_ID=panel@pve!panel
 PVE_TOKEN_SECRET=your-token-secret
-JWT_SECRET=replace-with-a-long-random-secret
+# Paste the output of: openssl rand -base64 48
+JWT_SECRET=
 ```
+
+The panel refuses to start with an empty, short or placeholder `JWT_SECRET` and
+never generates or replaces it for you. Changing it later signs everyone out and
+makes stored two-factor and SMTP secrets unreadable; set those up again afterwards.
 
 Create the first administrator:
 
@@ -393,6 +398,7 @@ COOKIE_SECURE=false
 
 ```bash
 cp example.env .env
+# fill in PVE_* and a long random JWT_SECRET (openssl rand -base64 48)
 docker compose up -d --build
 ```
 
@@ -1039,6 +1045,7 @@ Key controls include:
 - Application-level ownership validation
 - Separate customer and admin HTTP servers
 - Separate customer/admin sessions
+- Weak or placeholder `JWT_SECRET` values stop startup (never auto-generated)
 - Admin interface bound to localhost by default
 - `httpOnly` session cookies
 - `SameSite=Strict`

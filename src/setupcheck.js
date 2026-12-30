@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { db } from './db.js';
 import { config } from './config.js';
+import { weakJwtSecretReason } from './jwt-secret.js';
 import { pve, probe, clusterGuests, guestPath, bootDiskKey, diskSizeGb } from './pve.js';
 import { allNetworks } from './network.js';
 import { adminOverview } from './vpn.js';
@@ -610,9 +611,10 @@ function checkEmail(c) {
 
 function checkSecurity(c, ctx) {
   const secret = config.jwtSecret;
-  if (secret.length < 32 || /change-?me|replace-?(me|with)|^(secret|password|example)/i.test(secret)) {
+  const weak = weakJwtSecretReason(secret);
+  if (weak) {
     c.add('security', 'sec:jwt', 'error', 'JWT_SECRET is weak',
-      'It signs every session and protects the stored 2FA and SMTP secrets. A guessable value lets anyone forge a sign-in.', {
+      `It signs every session and protects the stored 2FA and SMTP secrets (${weak}). A guessable value lets anyone forge a sign-in.`, {
         text: 'Set a long random value and restart. Everyone has to sign in again; stored two-factor and SMTP secrets must be set up again.',
         commands: ['openssl rand -base64 48'],
       });
