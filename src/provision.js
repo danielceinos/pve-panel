@@ -10,7 +10,7 @@ import { setupWindows, windowsPasswordProblem } from './windows.js';
 import { agentExec } from './agent.js';
 import { expiryForNewServer } from './expiry.js';
 import { activeRun } from './winupdate.js';
-import { forgetServerBackups } from './backups.js';
+import { forgetServerBackups, beginGuestOperation, trackGuestOperation } from './backups.js';
 import { offeredContainerTemplates, containerRow, containerParams, containerMac } from './containers.js';
 
 const MB = 1024 ** 2;
@@ -409,6 +409,7 @@ export async function reinstallServer(req, row, input) {
   if (creatingFor.has(account.id)) {
     throw new ProvisionError(409, 'Another server is being set up. Wait until it has finished.');
   }
+  const releaseGuest = beginGuestOperation(row.vmid);
   creatingFor.add(account.id);
 
   let background = false;
@@ -453,6 +454,12 @@ export async function reinstallServer(req, row, input) {
     }
     const net = config.network.enabled ? await ensureNetwork(account.id) : null;
 
+    // Recheck the assignment after all asynchronous validation.
+    const current = db.prepare('SELECT v.*, u.deleting FROM vms v JOIN users u ON u.id = v.user_id WHERE v.vmid = ?').get(vmid);
+    if (!current || current.assignment_token !== row.assignment_token || current.lifecycle_id !== row.lifecycle_id
+        || current.deleting || !['ready', 'failed'].includes(current.state)) {
+      throw new ProvisionError(409, 'The server assignment or state has changed.');
+    }
     // The row keeps the ID reserved: new creations skip IDs the panel knows.
     await verifyGuestIdentity(row);
     const updated = db.prepare(`
@@ -509,10 +516,14 @@ export async function reinstallServer(req, row, input) {
         audit(actor, vmid, 'server_reinstall_failed', { error: err.message });
         invalidateGuestCache();
       } finally {
+        // A failed/interrupted reinstall may still have a task in Proxmox.
+        // Keep its lease for an administrator to check.
+        if (db.prepare('SELECT state FROM vms WHERE vmid = ?').get(vmid)?.state === 'ready') releaseGuest();
         creatingFor.delete(account.id);
       }
     })();
   } finally {
+    if (!background) releaseGuest();
     if (!background) creatingFor.delete(account.id);
   }
 }
@@ -547,7 +558,9 @@ export async function resizeServer(req, row, { cores, memoryMb, diskGb, restart 
   if (row.expired_at) throw new ProvisionError(403, 'This server has expired. Extend it first.');
   if (row.state !== 'ready') throw new ProvisionError(409, 'Wait until the current operation on this server has finished');
   if (resizing.has(row.vmid)) throw new ProvisionError(409, 'This server is already being resized');
+  const releaseGuest = beginGuestOperation(row.vmid);
   resizing.add(row.vmid);
+  let uncertain = false;
   try {
     const guest = await verifyGuestIdentity(row);
     const path = guestPath(guest);
@@ -591,8 +604,13 @@ export async function resizeServer(req, row, { cores, memoryMb, diskGb, restart 
     if (diskChanged) {
       try {
         await verifyGuestIdentity(row);
-        await waitTask(guest.node, await pve.put(`${path}/resize`, { disk, size: `${next.diskGb}G` }));
+        uncertain = true;
+        const resizeUpid = await pve.put(`${path}/resize`, { disk, size: `${next.diskGb}G` });
+        trackGuestOperation(row.vmid, guest.node, resizeUpid ?? null);
+        await waitTask(guest.node, resizeUpid);
+        uncertain = false;
       } catch (err) {
+        if (/^Proxmox task failed:/.test(err.message) || (err.statusCode >= 400 && err.statusCode < 500)) uncertain = false;
         throw new ProvisionError(502, `Proxmox could not enlarge the disk: ${err.message}`
           + (cpuMemChanged ? ' (the CPU/memory change was saved)' : ''));
       }
@@ -626,7 +644,12 @@ export async function resizeServer(req, row, { cores, memoryMb, diskGb, restart 
     if (cpuMemChanged && running && restart && !container) {
       await checkGuestNetwork(path, row);
       await verifyGuestIdentity(row);
+      uncertain = true;
+      trackGuestOperation(row.vmid, guest.node, null);
       restartTask = await pve.post(`${path}/status/reboot`); // a Proxmox restart applies pending changes
+      trackGuestOperation(row.vmid, guest.node, restartTask ?? null);
+      await waitTask(guest.node, restartTask);
+      uncertain = false;
       invalidateGuestCache();
     }
     audit(req, row.vmid, 'server_resized', { before: cur, after: next, restart: !!restartTask });
@@ -637,8 +660,12 @@ export async function resizeServer(req, row, { cores, memoryMb, diskGb, restart 
       restartTask: typeof restartTask === 'string' ? restartTask : null,
       windowsDisk,
     };
+  } catch (err) {
+    if (/^Proxmox task failed:/.test(err.message) || (err.statusCode >= 400 && err.statusCode < 500)) uncertain = false;
+    throw err;
   } finally {
     resizing.delete(row.vmid);
+    if (!uncertain) releaseGuest();
   }
 }
 
@@ -646,39 +673,57 @@ export async function resizeServer(req, row, { cores, memoryMb, diskGb, restart 
 
 /** Destroys a customer-created server (must be stopped) and removes its record. */
 export async function deleteServer(req, row) {
-  const guests = await clusterGuests(true);
-  const guest = guests.get(row.vmid);
+  const release = beginGuestOperation(row.vmid);
+  let retain = false;
+  try {
+    const removeRow = () => db.prepare('DELETE FROM vms WHERE vmid = ? AND user_id = ? AND assignment_token = ?')
+      .run(row.vmid, row.user_id, row.assignment_token).changes > 0;
+    const current = db.prepare('SELECT v.*, u.deleting FROM vms v JOIN users u ON u.id = v.user_id WHERE v.vmid = ?').get(row.vmid);
+    if (!current || current.assignment_token !== row.assignment_token || current.lifecycle_id !== row.lifecycle_id || current.deleting) {
+      throw new ProvisionError(409, 'The server assignment or state has changed.');
+    }
+    if (!(await clusterGuests(true)).has(row.vmid)) {
+      // Clone never happened or VM already gone: just drop the record.
+      if (!removeRow()) throw new ProvisionError(409, 'The server assignment changed.');
+      audit(req, row.vmid, 'server_deleted');
+      return { removed: true };
+    }
+    const guest = await verifyGuestIdentity(row);
+    if (guest.status !== 'stopped') {
+      throw new ProvisionError(409, 'Shut down the server before deleting it');
+    }
 
-  if (!guest) {
-    // Clone never happened or VM already gone: just drop the record.
-    db.prepare('DELETE FROM vms WHERE vmid = ?').run(row.vmid);
-    audit(req, row.vmid, 'server_deleted');
-    return { removed: true };
-  }
-  const checked = await verifyGuestIdentity(row);
-  if (checked.status !== 'stopped') {
-    throw new ProvisionError(409, 'Shut down the server before deleting it');
-  }
+    const path = guestPath(guest); // VM or container
+    db.prepare("UPDATE vms SET state = 'deleting' WHERE vmid = ? AND assignment_token = ?").run(row.vmid, row.assignment_token);
+    let upid;
+    retain = true;
+    try {
+      upid = await pve.del(path, { purge: 1, 'destroy-unreferenced-disks': 1 });
+      trackGuestOperation(row.vmid, guest.node, upid ?? null);
+    } catch (err) {
+      if (err.statusCode >= 400 && err.statusCode < 500) retain = false;
+      db.prepare("UPDATE vms SET state = 'failed', error = ? WHERE vmid = ? AND assignment_token = ?")
+        .run(String(err.message).slice(0, 500), row.vmid, row.assignment_token);
+      throw err;
+    }
+    audit(req, row.vmid, 'server_delete_started');
 
-  const path = guestPath(checked); // VM or container
-  const upid = await pve.del(path, { purge: 1, 'destroy-unreferenced-disks': 1 });
-  db.prepare("UPDATE vms SET state = 'deleting' WHERE vmid = ? AND assignment_token = ?").run(row.vmid, row.assignment_token);
-  audit(req, row.vmid, 'server_delete_started');
+    const actor = { account: { id: req.account.id }, ip: req.ip };
+    waitTask(guest.node, upid)
+      .then(async () => {
+        try {
+          if (!removeRow()) return;
+          audit(actor, row.vmid, 'server_deleted');
+          await forgetServerBackups(row, guest.node);
+        } finally { release(); }
+      })
+      .catch((err) => {
+        if (/^Proxmox task failed:/.test(err.message)) release();
+        db.prepare("UPDATE vms SET state = 'failed', error = ? WHERE vmid = ? AND assignment_token = ?")
+          .run(`Deleting failed: ${err.message}`.slice(0, 500), row.vmid, row.assignment_token);
+      })
+      .finally(invalidateGuestCache);
 
-  const actor = { account: { id: req.account.id }, ip: req.ip };
-  waitTask(checked.node, upid)
-    .then(async () => {
-      const removed = db.prepare('DELETE FROM vms WHERE vmid = ? AND user_id = ? AND guest_uid = ? AND guest_rtime = ? AND assignment_token = ?')
-        .run(row.vmid, row.user_id, row.guest_uid, row.guest_rtime, row.assignment_token);
-      if (!removed.changes) return;
-      audit(actor, row.vmid, 'server_deleted');
-      await forgetServerBackups(row.vmid, checked.node);
-    })
-    .catch((err) => {
-      db.prepare("UPDATE vms SET state = 'failed', error = ? WHERE vmid = ? AND user_id = ? AND guest_uid = ? AND guest_rtime = ? AND assignment_token = ?")
-        .run(`Deleting failed: ${err.message}`.slice(0, 500), row.vmid, row.user_id, row.guest_uid, row.guest_rtime, row.assignment_token);
-    })
-    .finally(invalidateGuestCache);
-
-  return { removed: false };
+    return { removed: false };
+  } finally { if (!retain) release(); }
 }

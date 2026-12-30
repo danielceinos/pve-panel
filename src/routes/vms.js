@@ -2,7 +2,7 @@ import { Readable } from 'node:stream';
 import { db, audit } from '../db.js';
 import { config } from '../config.js';
 import {
-  pve, clusterGuests, guestPath, invalidateGuestCache, bootDiskKey, diskSizeGb, guestIdentityMatches, verifyGuestIdentity,
+  pve, clusterGuests, guestPath, invalidateGuestCache, bootDiskKey, diskSizeGb, guestIdentityMatches, verifyGuestIdentity, waitTask,
 } from '../pve.js';
 import {
   limitsOf, usageOf, offeredTemplates, createServer, deleteServer, reinstallServer, resizeServer,
@@ -15,7 +15,7 @@ import { containerIps } from '../containers.js';
 import { expiryInfo, expirySettings, customerExtend } from '../expiry.js';
 import { updateInfo, startUpdates, refreshForServer } from '../winupdate.js';
 import {
-  backupInfo, backupsAvailableFor, startBackup, startRestore, deleteBackup, setSchedule, listFiles, downloadFile,
+  backupInfo, backupsAvailableFor, startBackup, startRestore, deleteBackup, setSchedule, listFiles, downloadFile, beginGuestOperation, trackGuestOperation,
 } from '../backups.js';
 
 const ownedByUser = db.prepare('SELECT * FROM vms WHERE vmid = ? AND user_id = ?');
@@ -60,6 +60,29 @@ async function ownedGuest(req) {
   }
   const guest = await verifyGuestIdentity(row);
   return { row, guest, path: guestPath(guest) };
+}
+
+// Keep the panel-side barrier until the Proxmox task has ended.
+async function guardedTask(row, guest, action, prepare = null) {
+  const release = beginGuestOperation(row.vmid);
+  let submitted = false;
+  try {
+    const current = await verifyGuestIdentity(row);
+    if (current.node !== guest.node) throw Object.assign(new Error('Server moved. Try again.'), { statusCode: 409 });
+    const input = prepare && await prepare();
+    if (prepare && (await verifyGuestIdentity(row)).node !== guest.node) {
+      throw Object.assign(new Error('Server moved. Try again.'), { statusCode: 409 });
+    }
+    submitted = true;
+    const upid = await action(input);
+    trackGuestOperation(guest.vmid, guest.node, upid ?? null);
+    await waitTask(guest.node, upid);
+    release();
+    return upid;
+  } catch (err) {
+    if (!submitted || (err.statusCode >= 400 && err.statusCode < 500) || /^Proxmox task failed:/.test(err.message)) release();
+    throw err;
+  }
 }
 
 function recordTask(req, guest, upid, action) {
@@ -272,8 +295,12 @@ export default async function vmRoutes(app) {
     const vmid = Number(req.params.vmid);
     const row = Number.isInteger(vmid) ? ownedByUser.get(vmid, req.account.id) : null;
     if (!row) throw notFound();
-    await verifyGuestIdentity(row);
-    return reply.code(202).send(await startUpdates(req, row, req.body));
+    const release = beginGuestOperation(row.vmid);
+    try {
+      await verifyGuestIdentity(row);
+      return reply.code(202).send(await startUpdates(req, row, req.body));
+    }
+    finally { release(); }
   });
 
   // The customer's one self-service extension (if allowed for them)
@@ -492,8 +519,8 @@ export default async function vmRoutes(app) {
     if (row.expired_at && ['start', 'reboot'].includes(action)) {
       return reply.code(403).send({ error: 'This server has expired. Extend it to use it again.' });
     }
-    if (['start', 'reboot'].includes(action)) await checkGuestNetwork(path, row);
-    const upid = await pve.post(`${path}/status/${action}`);
+    const upid = await guardedTask(row, guest, () => pve.post(`${path}/status/${action}`),
+      ['start', 'reboot'].includes(action) ? () => checkGuestNetwork(path, row) : null);
     return recordTask(req, guest, upid, `power_${action}`);
   });
 
@@ -546,54 +573,55 @@ export default async function vmRoutes(app) {
       },
     },
   }, async (req, reply) => {
-    const { guest, path } = await ownedGuest(req);
+    const { row, guest, path } = await ownedGuest(req);
     const { name, description = '', includeRam = false } = req.body;
     if (!SNAPSHOT_NAME.test(name)) {
       return reply.code(400).send({
         error: 'Snapshot names start with a letter and use only letters, numbers, - and _ (2–40 characters)',
       });
     }
-    const existing = (await pve.get(`${path}/snapshot`)).filter((s) => s.name !== 'current');
-    if (existing.length >= config.limits.maxSnapshots) {
-      return reply.code(409).send({
-        error: `Your plan allows ${config.limits.maxSnapshots} snapshots. Delete one to create another.`,
-      });
-    }
-    // Saving RAM (vmstate) only exists for VMs and needs a running VM. It also
-    // skips the guest-agent filesystem freeze, which can hang on some guests
-    // (e.g. Windows VSS). The state file uses disk space equal to the used RAM.
-    const params = { snapname: name, description };
-    if (includeRam) {
-      // Live status, not the few-seconds cache: the server may have just been started.
-      const live = guest.type === 'qemu' ? (await pve.get(`${path}/status/current`)).status : null;
-      if (live !== 'running') {
-        return reply.code(400).send({ error: 'RAM can only be included for a running VM' });
+    const upid = await guardedTask(row, guest, (params) => pve.post(`${path}/snapshot`, params), async () => {
+      const existing = (await pve.get(`${path}/snapshot`)).filter((s) => s.name !== 'current');
+      if (existing.length >= config.limits.maxSnapshots) {
+        throw Object.assign(new Error(`Your plan allows ${config.limits.maxSnapshots} snapshots. Delete one to create another.`), { statusCode: 409 });
       }
-      params.vmstate = 1;
-    }
-    const upid = await pve.post(`${path}/snapshot`, params);
+      // Saving RAM (vmstate) only exists for VMs and needs a running VM. It also
+      // skips the guest-agent filesystem freeze, which can hang on some guests
+      // (e.g. Windows VSS). The state file uses disk space equal to the used RAM.
+      const params = { snapname: name, description };
+      if (includeRam) {
+        // Live status, not the few-seconds cache: the server may have just been started.
+        const live = guest.type === 'qemu' ? (await pve.get(`${path}/status/current`)).status : null;
+        if (live !== 'running') {
+          throw Object.assign(new Error('RAM can only be included for a running VM'), { statusCode: 400 });
+        }
+        params.vmstate = 1;
+      }
+      return params;
+    });
     return recordTask(req, guest, upid, 'snapshot_create');
   });
 
   app.post('/api/vms/:vmid/snapshots/:name/rollback', async (req, reply) => {
     const { row, guest, path } = await ownedGuest(req);
     if (!SNAPSHOT_NAME.test(req.params.name)) return reply.code(400).send({ error: 'Invalid snapshot name' });
-    if (requireNetworkMode(row)) {
+    const upid = await guardedTask(row, guest, () => pve.post(`${path}/snapshot/${req.params.name}/rollback`), async () => {
+      if (row.expired_at) throw Object.assign(new Error('This server has expired. Extend it first.'), { statusCode: 403 });
+      if (!requireNetworkMode(row)) return;
       // A RAM snapshot can start immediately, regardless of the start option.
       const saved = await pve.get(`${path}/snapshot/${req.params.name}/config`);
       if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
-        return reply.code(409).send({ error: 'Snapshot network configuration is unavailable. Contact your provider.' });
+        throw Object.assign(new Error('Snapshot network configuration is unavailable. Contact your provider.'), { statusCode: 409 });
       }
       await checkGuestNetwork(path, row, saved);
-    }
-    const upid = await pve.post(`${path}/snapshot/${req.params.name}/rollback`);
+    });
     return recordTask(req, guest, upid, 'snapshot_rollback');
   });
 
   app.delete('/api/vms/:vmid/snapshots/:name', async (req, reply) => {
-    const { guest, path } = await ownedGuest(req);
+    const { row, guest, path } = await ownedGuest(req);
     if (!SNAPSHOT_NAME.test(req.params.name)) return reply.code(400).send({ error: 'Invalid snapshot name' });
-    const upid = await pve.del(`${path}/snapshot/${req.params.name}`);
+    const upid = await guardedTask(row, guest, () => pve.del(`${path}/snapshot/${req.params.name}`));
     return recordTask(req, guest, upid, 'snapshot_delete');
   });
 

@@ -64,7 +64,7 @@ The [Setup check](../administration/setup-check) shows which of these rights are
 | Backup storage | The storage from step 1 |
 | Backups per server | How many backups a customer may keep per server (made by them or automatic). Per customer under **Customers → Limits** (0 = no backups for that customer). |
 | Automatic backups | Customers may set up daily/weekly backups |
-| Keep backups of deleted servers | Backups are currently retained when a server is deleted, regardless of this setting. An administrator must review and remove them in Proxmox. |
+| Keep backups of deleted servers | On by default. If disabled, the panel removes only verified, unprotected backups of the deleted assignment. |
 
 ## Privacy: who sees which backup
 
@@ -87,9 +87,8 @@ The [Setup check](../administration/setup-check) shows which of these rights are
   operators. If a volume is replaced, remove its old panel record only after
   reviewing it; never copy attribution to another volume.
 - Automatic rotation deletes only verified backups of the current assignment.
-  On server deletion, backups are retained for provider review because the
-  deletion path no longer has the assignment token. This applies even when
-  **Keep backups of deleted servers** is off.
+  When server deletion also removes backups, copies of other assignments and copies
+  that cannot be verified stay available to the administrator in Proxmox.
 - Every file download is recorded in the **Activity** log.
 
 ## Good to know
@@ -99,7 +98,14 @@ The [Setup check](../administration/setup-check) shows which of these rights are
 - Restoring replaces the server including its snapshots. The panel puts the network
   isolation rules back afterwards, even if the backup is older than them.
 - At most two backups run at the same time (`BACKUP_PARALLEL` in `.env`); others wait.
-  Jobs survive a restart of the panel.
+  Jobs survive a restart of the panel. A job is checked against the current owner,
+  server state and backup access before it runs. Older jobs that lack these details
+  cannot safely resume. Older automatic schedules must be set up again.
+- The panel blocks changes to a server while its backup or restore is running.
+  If the panel cannot tell whether a Proxmox task finished, it keeps the server
+  blocked for an administrator to check. A restart retries known task IDs.
+  Proxmox and the panel database do not share a transaction: changes made directly
+  in Proxmox, or by another service, are outside this protection.
 - The first **Browse files** on a backup takes up to a minute: Proxmox starts a small
   helper VM to read it.
 - Whole-server restore is supported for VMs and containers (LXC).

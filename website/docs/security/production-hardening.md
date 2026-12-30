@@ -120,9 +120,8 @@ backups.
 - For customer VM backups (PBS or backup storage), keep copies independent of
   the panel and Proxmox host too: a separate PBS or offsite target, a
   retention/prune policy, protected or immutable backups where available, and
-  periodic restore tests. In **Settings → Backups**, consider enabling **Keep
-  backups of deleted servers** if deleted servers must remain recoverable. The
-  default removes panel-made backups with the server.
+  periodic restore tests. Check **Keep backups of deleted servers** under
+  **Settings → Backups**. It is on by default for new installations.
 - Back up the Proxmox configuration and the reverse proxy/TLS configuration as
   well. Keep restore instructions where you can reach them without the panel.
 

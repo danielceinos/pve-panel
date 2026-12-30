@@ -276,7 +276,6 @@ export async function checkGuestNetwork(path, row, savedConfig = null) {
 
 // VPN setup must not append rules based on comments or modify running guests.
 export async function ensureVpnRules(path, net) { await verifyIsolation(path, net); }
-export async function ensureEgressRules(path, net) { await verifyIsolation(path, net); }
 
 export async function reapplyIsolation(log) {
   if (!config.network.enabled) return;

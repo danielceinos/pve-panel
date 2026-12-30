@@ -1,6 +1,7 @@
 import bcrypt from 'bcryptjs';
 import { db, audit } from '../db.js';
-import { pve, clusterGuests, locateTemplate, invalidateGuestCache, guestPath, guestForBinding, guestIdentityMatches, verifyGuestIdentity } from '../pve.js';
+import { pve, clusterGuests, locateTemplate, invalidateGuestCache, guestPath, guestIdentityMatches, verifyGuestIdentity, waitTask } from '../pve.js';
+import { assignGuest } from '../assignments.js';
 import { startCustomerDeletion, deletionPlan, destroyServer, isProtected } from '../cleanup.js';
 import { tailscaleOverview } from '../tailscale.js';
 import { SCHEMES, currentScheme, setScheme } from '../appearance.js';
@@ -19,7 +20,7 @@ import {
 } from '../mail.js';
 import { sendInvitation, unusablePassword, inviteState } from '../invite.js';
 import { usageOf } from '../provision.js';
-import { backupSettings, saveBackupSettings, backupStorages } from '../backups.js';
+import { backupSettings, saveBackupSettings, backupStorages, assertNoBackupRestore, beginGuestOperation, trackGuestOperation } from '../backups.js';
 import { containerImages, containerStorages, forgetImageCache } from '../containers.js';
 import { networkOf, allNetworks, checkGuestNetwork } from '../network.js';
 import { adminOverview, removeDevice, syncGateway } from '../vpn.js';
@@ -379,34 +380,8 @@ export default async function adminRoutes(app) {
     },
   }, async (req, reply) => {
     const vmid = Number(req.params.vmid);
-    const user = db.prepare('SELECT id, email FROM users WHERE id = ?').get(req.body.userId);
-    if (!user) return badRequest(reply, 'That customer no longer exists');
-    const guest = await guestForBinding(vmid);
     const label = req.body.label?.trim() || null;
-    const previous = db.prepare('SELECT * FROM vms WHERE vmid = ?').get(vmid);
-    const sameGuest = guestIdentityMatches(previous, guest);
-    if (!sameGuest) db.prepare('DELETE FROM backups WHERE vmid = ?').run(vmid);
-    db.prepare(`
-      INSERT INTO vms (vmid, user_id, type, label, guest_uid, guest_rtime) VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(vmid) DO UPDATE SET user_id = excluded.user_id, type = excluded.type, label = excluded.label,
-        guest_uid = excluded.guest_uid, guest_rtime = excluded.guest_rtime
-    `).run(vmid, user.id, guest.type, label, guest.uid, guest.rtime);
-    if (previous && (!sameGuest || previous.user_id !== user.id)) {
-      db.prepare('DELETE FROM tasks WHERE vmid = ?').run(vmid);
-      db.prepare('DELETE FROM tailscale WHERE vmid = ?').run(vmid);
-      db.prepare('DELETE FROM winupdates WHERE vmid = ?').run(vmid);
-      db.prepare('DELETE FROM backup_schedules WHERE vmid = ?').run(vmid);
-      if (!sameGuest) db.prepare(`UPDATE vms SET state = 'ready', error = NULL, progress = NULL,
-        created_by_customer = 0, spec = NULL, ostype = NULL WHERE vmid = ?`).run(vmid);
-      db.prepare("UPDATE vms SET assigned_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE vmid = ?").run(vmid);
-    }
-    invalidateGuestCache();
-    const renamedOnly = previous?.user_id === user.id && sameGuest;
-    if (!renamedOnly) {
-      db.prepare(`UPDATE vms SET expires_at = NULL, expiry_set_at = NULL, expiry_manual = 0, expired_at = NULL,
-                  expiry_notified = NULL, self_extended = 0 WHERE vmid = ?`).run(vmid);
-      applyCustomerRule(user.id);       // e.g. the customer's fixed end date
-    }
+    const { guest, user, renamedOnly } = await assignGuest(vmid, req.body.userId, label);
     audit(req, vmid, renamedOnly ? 'admin_vm_rename' : 'admin_vm_assign', { email: user.email, label });
     return { vmid, userId: user.id, owner: user.email, label, type: guest.type };
   });
@@ -541,8 +516,22 @@ export default async function adminRoutes(app) {
       return reply.code(400).send({ error: `Unsupported action "${action}"` });
     }
     if (row.state !== 'ready') return reply.code(409).send({ error: 'Wait until the current operation has finished' });
-    if (['start', 'reboot'].includes(action)) await checkGuestNetwork(guestPath(guest), row);
-    const upid = await pve.post(`${guestPath(guest)}/status/${action}`);
+    const release = beginGuestOperation(guest.vmid);
+    let upid;
+    let submitted = false;
+    try {
+      if (['start', 'reboot'].includes(action)) await checkGuestNetwork(guestPath(guest), row);
+      const current = await verifyGuestIdentity(row);
+      if (current.node !== guest.node) return reply.code(409).send({ error: 'Server moved. Try again.' });
+      submitted = true;
+      upid = await pve.post(`${guestPath(current)}/status/${action}`);
+      trackGuestOperation(guest.vmid, guest.node, upid ?? null);
+      await waitTask(guest.node, upid);
+      release();
+    } catch (err) {
+      if ((err.statusCode >= 400 && err.statusCode < 500) || /^Proxmox task failed:/.test(err.message)) release();
+      throw err;
+    } finally { if (!submitted) release(); }
     invalidateGuestCache();
     audit(req, guest.vmid, `admin_power_${action}`);
     return { task: typeof upid === 'string' && upid.startsWith('UPID:') ? upid : null };
@@ -554,6 +543,7 @@ export default async function adminRoutes(app) {
     if (row.state === 'creating' || row.state === 'deleting') {
       return reply.code(409).send({ error: 'Wait until the current operation has finished' });
     }
+    assertNoBackupRestore(guest.vmid);
     const actor = { account: { id: req.account.id }, ip: req.ip };
     destroyServer(actor, guest.vmid, row).catch((err) => {
       db.prepare("UPDATE vms SET state = 'failed', error = ? WHERE vmid = ? AND user_id = ? AND guest_uid IS ? AND guest_rtime IS ? AND assignment_token IS ?")
@@ -573,7 +563,14 @@ export default async function adminRoutes(app) {
 
   app.delete('/api/admin/vms/:vmid', async (req, reply) => {
     const vmid = Number(req.params.vmid);
-    db.prepare('DELETE FROM vms WHERE vmid = ?').run(vmid);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      assertNoBackupRestore(vmid);
+      const row = db.prepare('SELECT state FROM vms WHERE vmid = ?').get(vmid);
+      if (row && row.state !== 'ready' && row.state !== 'failed') throw Object.assign(new Error('Wait until the current operation has finished'), { statusCode: 409 });
+      db.prepare('DELETE FROM vms WHERE vmid = ?').run(vmid);
+      db.exec('COMMIT');
+    } catch (err) { db.exec('ROLLBACK'); throw err; }
     audit(req, vmid, 'admin_vm_unassign');
     return reply.code(204).send();
   });

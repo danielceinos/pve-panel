@@ -102,12 +102,12 @@ test('only verified backups of the current assignment are visible', async () => 
     assert.equal((await lena.req('DELETE', `/api/vms/${vmid}/backups?id=${encodeURIComponent(id)}`)).status, 404);
   }
   const own = i.backups[0].id;
-  const oldAssignment = dbh.prepare('SELECT assignment_id FROM vms WHERE vmid = ?').get(vmid).assignment_id;
+  const oldAssignment = dbh.prepare('SELECT assignment_token FROM vms WHERE vmid = ?').get(vmid).assignment_token;
   await admin.put(`/api/admin/vms/${vmid}`, { userId: tom.userId });
   assert.equal((await lena.get(`/api/vms/${vmid}/backups`)).status, 404);
   assert.deepEqual((await info(tom)).backups, []);
   await admin.put(`/api/admin/vms/${vmid}`, { userId: lena.userId });
-  assert.notEqual(dbh.prepare('SELECT assignment_id FROM vms WHERE vmid = ?').get(vmid).assignment_id, oldAssignment);
+  assert.notEqual(dbh.prepare('SELECT assignment_token FROM vms WHERE vmid = ?').get(vmid).assignment_token, oldAssignment);
   i = await info();
   assert.deepEqual(i.backups, []);
   assert.equal(i.job, null);

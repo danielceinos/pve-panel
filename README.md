@@ -905,7 +905,7 @@ Daily/weekly ─┴─ queue ─ vzdump ─ PBS ─┤
 - **privacy:** customers see only panel backups verified for their current server assignment
 - provider backups and older backups without verifiable attribution stay provider-only
 - the panel uses the Proxmox API only; it never holds PBS credentials
-- for production, keep independent copies of customer backups (retention/immutability, offsite) and consider **Keep backups of deleted servers**; the default removes panel-made backups with the server. The panel database needs its own separate backup (see [Production hardening](https://sebastianflint.github.io/pve-panel/docs/security/production-hardening))
+- by default, deleting a server retains its backups. Keep additional copies offsite that the panel cannot delete. Back up the panel database separately (see [Production hardening](https://sebastianflint.github.io/pve-panel/docs/security/production-hardening))
 
 Switch it on under **Settings → Backups** after adding the rights:
 
