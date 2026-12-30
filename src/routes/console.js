@@ -3,6 +3,7 @@ import WebSocket from 'ws';
 import { db, audit } from '../db.js';
 import { pve, verifyGuestIdentity, guestPath, authHeader, tlsOptions, pveWebSocketUrl, clusterGuests, guestIdentityMatches } from '../pve.js';
 import { sessionIsValid } from '../sessions.js';
+import { checkGuestNetwork } from '../network.js';
 
 const ownedByUser = db.prepare('SELECT * FROM vms WHERE vmid = ? AND user_id = ?');
 
@@ -58,6 +59,10 @@ export default async function consoleRoutes(app) {
     const guest = await verifyGuestIdentity(row);
     if (guest.status !== 'running') {
       return reply.code(409).send({ error: 'Start the server to open its console' });
+    }
+    await checkGuestNetwork(guestPath(guest), row);
+    if ((await verifyGuestIdentity(row)).node !== guest.node) {
+      return reply.code(409).send({ error: 'Server moved. Try again.' });
     }
 
     const vnc = await pve.post(`${guestPath(guest)}/vncproxy`, { websocket: 1 });

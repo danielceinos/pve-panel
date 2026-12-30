@@ -95,8 +95,10 @@ The [Setup check](../administration/setup-check) shows which of these rights are
 
 - Backups don't count against the customer's disk quota. A restore does check the plan:
   a backup of a larger server can't be restored if it doesn't fit.
-- Restoring replaces the server including its snapshots. The panel puts the network
-  isolation rules back afterwards, even if the backup is older than them.
+- Restoring replaces the server including its snapshots. For a server on a
+  panel-managed network, the panel checks the backup's saved network before
+  restoring it. The restored server stays stopped if the panel cannot verify
+  the network or restore its firewall rules.
 - At most two backups run at the same time (`BACKUP_PARALLEL` in `.env`); others wait.
   Jobs survive a restart of the panel. A job is checked against the current owner,
   server state and backup access before it runs. Older jobs that lack these details

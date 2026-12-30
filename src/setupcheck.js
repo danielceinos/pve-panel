@@ -95,7 +95,7 @@ const isForbidden = (err) => err?.statusCode === 403;
 function aclFix(p, missing, role = 'PanelCustomer') {
   return {
     text: `Add the missing privileges to the role ${tokenUser()} has on ${p} (here called ${role}), or give it that role `
-      + 'on the path. If the API token has privilege separation, use --tokens with the token ID instead of --users.',
+      + 'on the path. For a token with privilege separation, the user and token both need the grant.',
     commands: [
       `pveum role modify ${role} --append 1 --privs "${missing.join(' ')}"`,
       `pveum acl modify ${p} --users ${tokenUser()} --roles ${role}${p === '/' || p.startsWith('/nodes/') ? ' --propagate 0' : ''}`,
@@ -526,7 +526,7 @@ async function checkNetworks(c, ctx) {
   let checked = 0;
   for (const row of rows) {
     const g = ctx.guests.get(row.vmid);
-    if (!g) { broken.push(`${row.vmid}: server not found`); continue; }
+    if (!guestIdentityMatches(row, g)) { broken.push(`${row.vmid}: guest identity not verified`); continue; }
     try {
       const net = networkOf(row.user_id);
       if (!net) throw new Error('customer network missing');
