@@ -2,9 +2,9 @@
 # pve-panel: customer panel (3000) + admin interface (3001) in one small image.
 # Pure JavaScript (no native modules), so it builds the same for amd64 and arm64.
 
-# Pinned to a patch release with the current security fixes (22.23.4: Brotli
-# CVE-2026-111497 and others). Dependabot proposes newer ones as pull requests.
-FROM node:22.23.4-bookworm-slim
+# Pinned to the Node 22.24.0 bookworm-slim multi-arch manifest digest
+# (December 2026 security release). Dependabot proposes newer ones as pull requests.
+FROM node:22.24.0-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
 
 # Links the image on ghcr.io to its repository (also set by the CI workflow)
 LABEL org.opencontainers.image.source="https://github.com/sebastianflint/pve-panel" \
