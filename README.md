@@ -130,7 +130,7 @@ PVE Panel was built with substantial help from an AI assistant (**Claude by Anth
 - Back up, restore and download single files from backups (Proxmox Backup Server)
 - Create LXC containers from the images offered by the administrator
 - Manage their own two-factor authentication and passkeys
-- Connect AI assistants through MCP with personal access tokens
+- Connect AI assistants through MCP with personal access tokens (opt-in)
 - See which panel version they're using
 
 ### Administrator experience
@@ -750,7 +750,11 @@ Details: [Passkeys](https://sebastianflint.github.io/pve-panel/docs/security/pas
 
 Connect AI assistants to the customer panel through the **Model Context Protocol** (Streamable HTTP).
 
-- create, list and revoke personal tokens under **Account → MCP access**
+- off by default; set `MCP_ENABLED=true` and restart to enable it
+- create, list and revoke personal tokens under **Account → MCP access**; creation requires the panel password
+- tokens default to read-only; write access must be explicitly selected
+- tokens expire after at most `MCP_TOKEN_TTL_DAYS` days (1–90, default 30); older non-expiring tokens are revoked on upgrade
+- administrators can remove customer tokens in the admin portal; password and security resets revoke tokens
 - the token is shown once; only its SHA-256 hash is stored
 - endpoint: `POST /mcp` on the customer portal, authenticated with `Authorization: Bearer <token>`
 - tools cover servers, power actions, snapshots, backups, templates, tasks and the account
@@ -1469,7 +1473,7 @@ Only these file names (`logo.*`, `os-windows.*`, `os-linux.*`) are served, with 
 | `GET/POST/PATCH/DELETE` | `/api/account/passkeys/...` | Manage passkeys |
 | `GET/POST` | `/api/account/mcp-tokens` | List or create MCP tokens |
 | `DELETE` | `/api/account/mcp-tokens/:id` | Revoke an MCP token |
-| `POST` | `/mcp` | MCP server (Bearer token) |
+| `POST` | `/mcp` | MCP server (Bearer token; opt-in) |
 | `POST` | `/api/auth/passkey/options`, `/api/auth/passkey/verify` | Sign in with a passkey |
 | `POST` | `/api/invite/check`, `/api/invite/accept` | Invitation link: check it, set the password |
 

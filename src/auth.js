@@ -7,6 +7,7 @@ import * as totp from './totp.js';
 import * as oidc from './oidc.js';
 import { checkInvitation, acceptInvitation } from './invite.js';
 import * as passkeys from './passkeys.js';
+import { revokeAllTokens } from './mcpTokens.js';
 
 // Password sign-ins per minute and address. Only the test suite raises it (all
 // browser tests sign in from 127.0.0.1 within a minute).
@@ -419,8 +420,17 @@ async function authPlugin(app, { scope }) {
     const state = totp.twoFactorState(req.account.id);
     if (state.required) return reply.code(403).send({ error: 'Your provider requires two-factor authentication for your account' });
     if (!totp.verify(req.account.id, req.body.code)) return reply.code(400).send({ error: 'That code is not correct' });
-    totp.reset(req.account.id);
-    audit(req, null, 'twofa_disabled');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      totp.reset(req.account.id);
+      const revoked = revokeAllTokens(req.account.id);
+      if (revoked.length) audit(req, null, 'mcp_tokens_revoked', { reason: 'twofa_disabled', count: revoked.length });
+      audit(req, null, 'twofa_disabled');
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
     return { enabled: false };
   });
 

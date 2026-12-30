@@ -2,10 +2,10 @@
 // JSON-RPC (initialize, tools/list, tools/call) and user ownership checks.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import crypto from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
-import { startStack, Session, waitFor } from '../support/stack.mjs';
+import { startStack, waitFor } from '../support/stack.mjs';
 
 let stack;
 let lena;
@@ -43,7 +43,7 @@ const toolData = (result) => {
 };
 
 before(async () => {
-  stack = await startStack();
+  stack = await startStack({ env: { MCP_ENABLED: 'true' } });
   await stack.offerTemplates();
   const admin = await stack.adminSession();
   lena = await stack.customerWith('mcp-lena@example.com', { limits: {} });
@@ -55,14 +55,16 @@ before(async () => {
 after(async () => { await stack?.stop(); });
 
 test('account tokens: secret shown once, hashed in the database, listable and revocable only by the owner', async () => {
-  assert.deepEqual((await lena.get('/api/account/mcp-tokens')).json, { tokens: [] });
+  assert.deepEqual((await lena.get('/api/account/mcp-tokens')).json, { tokens: [], maxDays: 30 });
   assert.equal((await stack.customer().get('/api/account/mcp-tokens')).status, 401);
 
-  const created = await lena.post('/api/account/mcp-tokens', { name: 'Claude Desktop' });
+  const created = await lena.post('/api/account/mcp-tokens', { name: 'Claude Desktop', scope: 'write', password: 'another-long-password' });
   assert.equal(created.status, 201, created.text);
   assert.match(created.json.token, /^pvep_[A-Za-z0-9_-]{43}$/);
   assert.equal(created.json.prefix, created.json.token.slice(0, 12));
   assert.equal(created.json.name, 'Claude Desktop');
+  assert.equal(created.json.scope, 'write');
+  assert.ok(created.json.expiresAt);
   token = created.json.token;
   tokenId = created.json.id;
 
@@ -199,22 +201,62 @@ test('creating a server through MCP runs the normal provisioning job', { timeout
   assert.ok(toolData(await callTool('list_servers')).some((s) => s.vmid === created.vmid));
 });
 
-test('an older session must confirm with the password before creating a token', async () => {
-  const enc = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
-  const iat = Math.floor(Date.now() / 1000) - 1800;
-  const unsigned = `${enc({ alg: 'HS256', typ: 'JWT' })}.${enc({ sub: lena.userId, scope: 'customer', iat, exp: iat + 7200 })}`;
-  const sig = crypto.createHmac('sha256', 'test-secret-test-secret-test-secret').update(unsigned).digest('base64url');
-  const old = new Session(stack.customerUrl);
-  old.cookies.set('panel_session', `${unsigned}.${sig}`);
-  assert.equal((await old.get('/api/account/mcp-tokens')).status, 200);
+test('read-only tokens require a password and deny writes, including mixed batches', async () => {
+  assert.equal((await lena.post('/api/account/mcp-tokens', { name: 'Read only' })).status, 403);
+  assert.equal((await lena.post('/api/account/mcp-tokens', { name: 'Read only', password: 'wrong-password-123' })).status, 403);
+  assert.equal((await lena.post('/api/account/mcp-tokens', { name: 'Bad expiry', password: 'another-long-password', expiresInDays: 31 })).status, 400);
+  const created = await lena.post('/api/account/mcp-tokens', { name: 'Read only', password: 'another-long-password', expiresInDays: 1 });
+  assert.equal(created.status, 201, created.text);
+  assert.equal(created.json.scope, 'read');
+  const readToken = created.json.token;
+  const tools = await rpc(readToken, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  assert.ok(tools.json.result.tools.some((t) => t.name === 'list_servers'));
+  assert.ok(!tools.json.result.tools.some((t) => t.name === 'power_server'));
+  const batch = await rpc(readToken, [
+    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_account' } },
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'power_server', arguments: { vmid: 101, action: 'stop' } } },
+  ]);
+  assert.equal(batch.status, 200);
+  assert.equal(batch.json[0].result.isError, undefined);
+  assert.equal(batch.json[1].result.isError, true);
+  assert.match(batch.json[1].result.content[0].text, /read-only/);
+  assert.equal((await rpc(readToken, Array.from({ length: 21 }, (_, id) => ({ jsonrpc: '2.0', id, method: 'ping' })))).status, 400);
+  const activity = (await (await stack.adminSession()).get('/api/admin/audit?limit=100')).json;
+  assert.ok(activity.some((a) => a.action === 'mcp_tool_denied' && JSON.parse(a.detail).tokenId === created.json.id));
+  assert.equal((await lena.del(`/api/account/mcp-tokens/${created.json.id}`)).status, 204);
+});
 
-  const noPassword = await old.post('/api/account/mcp-tokens', { name: 'Old session' });
-  assert.equal(noPassword.status, 403);
-  assert.equal(noPassword.json.needPassword, true);
-  assert.equal((await old.post('/api/account/mcp-tokens', { name: 'Old session', password: 'wrong-password-123' })).status, 403);
-  const ok = await old.post('/api/account/mcp-tokens', { name: 'Old session', password: 'another-long-password' });
-  assert.equal(ok.status, 201, ok.text);
-  assert.equal((await old.get('/api/account/mcp-tokens')).json.tokens.length, 2);
+test('expiry and administrator revocation stop token use', async () => {
+  const admin = await stack.adminSession();
+  const temporary = await tom.post('/api/account/mcp-tokens', { name: 'Temporary', password: 'another-long-password' });
+  assert.equal(temporary.status, 201, temporary.text);
+  const adminPath = `/api/admin/users/${tom.userId}/mcp-tokens/${temporary.json.id}`;
+  assert.equal((await stack.admin().del(adminPath)).status, 401);
+  assert.equal((await tom.del(adminPath)).status, 404);
+  assert.equal((await admin.get(`/api/admin/users/${tom.userId}/mcp-tokens`)).json.tokens[0].id, temporary.json.id);
+  const foreignOrigin = await fetch(`${stack.adminUrl}${adminPath}`, { method: 'DELETE', headers: {
+    cookie: [...admin.cookies].map(([k, v]) => `${k}=${v}`).join('; '), origin: 'https://other.example',
+  } });
+  assert.equal(foreignOrigin.status, 403);
+  assert.equal((await admin.del(`/api/admin/users/${lena.userId}/mcp-tokens/${temporary.json.id}`)).status, 404);
+  assert.equal((await admin.del(adminPath)).status, 204);
+  assert.equal((await rpc(temporary.json.token, { jsonrpc: '2.0', id: 1, method: 'ping' })).status, 401);
+
+  const expired = await tom.post('/api/account/mcp-tokens', { name: 'Expires', password: 'another-long-password' });
+  assert.equal(expired.status, 201, expired.text);
+  const fixtureDb = new DatabaseSync(path.join(stack.dir, 'panel.db'));
+  try { fixtureDb.prepare("UPDATE mcp_tokens SET expires_at = datetime('now', '-1 day') WHERE id = ?").run(expired.json.id); }
+  finally { fixtureDb.close(); }
+  assert.equal((await rpc(expired.json.token, { jsonrpc: '2.0', id: 1, method: 'ping' })).status, 401);
+
+  const reset = await tom.post('/api/account/mcp-tokens', { name: 'Reset', password: 'another-long-password' });
+  assert.equal(reset.status, 201, reset.text);
+  assert.equal((await admin.patch(`/api/admin/users/${tom.userId}`, { password: 'new-password-12345' })).status, 200);
+  assert.equal((await rpc(reset.json.token, { jsonrpc: '2.0', id: 1, method: 'ping' })).status, 401);
+  const securityReset = await tom.post('/api/account/mcp-tokens', { name: 'Security reset', password: 'new-password-12345' });
+  assert.equal(securityReset.status, 201, securityReset.text);
+  assert.equal((await admin.patch(`/api/admin/users/${tom.userId}`, { resetTotp: true })).status, 200);
+  assert.equal((await rpc(securityReset.json.token, { jsonrpc: '2.0', id: 1, method: 'ping' })).status, 401);
 });
 
 test('revoking a token stops MCP access; deleting the account removes its tokens', async () => {
@@ -222,7 +264,7 @@ test('revoking a token stops MCP access; deleting the account removes its tokens
   assert.equal((await rpc(token, { jsonrpc: '2.0', id: ++mcpId, method: 'ping' })).status, 401);
 
   const temp = await stack.customerWith('mcp-delete@example.com');
-  const tempToken = (await temp.post('/api/account/mcp-tokens', { name: 'Temporary' })).json.token;
+  const tempToken = (await temp.post('/api/account/mcp-tokens', { name: 'Temporary', password: 'another-long-password' })).json.token;
   assert.equal((await rpc(tempToken, { jsonrpc: '2.0', id: ++mcpId, method: 'ping' })).status, 200);
   const admin = await stack.adminSession();
   assert.equal((await admin.del(`/api/admin/users/${temp.userId}`)).status, 202);
