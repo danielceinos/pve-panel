@@ -25,6 +25,9 @@ test('an assigned guest can open its browser console', { timeout: 20_000 }, asyn
   try {
     const [hello] = await once(socket, 'message', { signal: AbortSignal.timeout(5_000) });
     assert.equal(hello.toString(), 'RFB 003.008\n');
+    const closed = once(socket, 'close', { signal: AbortSignal.timeout(5_000) });
+    assert.equal((await user.post('/api/auth/logout')).status, 204);
+    assert.equal((await closed)[0], 4001);
   } finally {
     socket.terminate();
   }

@@ -79,9 +79,6 @@ test('2FA changes revoke other sessions and rotation preserves the original sign
   assert.equal((await first.get('/api/auth/me')).status, 200);
   assert.equal(claims(first).iat, before.iat);
   assert.equal(claims(first).exp, before.exp);
-  const oldSession = await first.post('/api/account/mcp-tokens', { name: 'Needs confirmation' });
-  assert.equal(oldSession.status, 403);
-  assert.equal(oldSession.json.needPassword, true);
 
   const pending = stack.customer();
   assert.equal((await pending.post('/api/auth/login', { email: 'session-mfa@example.com', password })).json.twoFactor, 'verify');

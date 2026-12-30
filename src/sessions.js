@@ -85,4 +85,3 @@ export function revokeSession(id, userId, scope) {
   if (typeof id !== 'string' || !id) return 0;
   return Number(deleteOne.run(id, userId, scope).changes);
 }
-
