@@ -14,7 +14,7 @@ import path from 'node:path';
 import { db } from './db.js';
 import { config } from './config.js';
 import { weakJwtSecretReason } from './jwt-secret.js';
-import { pve, probe, clusterGuests, guestPath, bootDiskKey, diskSizeGb } from './pve.js';
+import { pve, probe, clusterGuests, guestPath, guestIdentityMatches, bootDiskKey, diskSizeGb } from './pve.js';
 import { allNetworks, networkOf, verifyIsolation } from './network.js';
 import { adminOverview } from './vpn.js';
 import { updatesEnabled } from './winupdate.js';
