@@ -18,5 +18,8 @@ sidebar_position: 1
   as the token owner through the normal customer API, so ownership checks, plan limits
   and audit logging apply; the admin API is not exposed. Tokens are deleted with the
   account.
+- **File uploads** pass the same ownership check on every request. They write into the
+  customer's own server with administrator rights, so whoever may upload controls that
+  server; `UPLOAD_MAX_MB=0` switches them off ([File uploads](../features/file-uploads.md)).
 - **Rate limits** on sign-in, power actions, snapshots, console and MCP.
 - **Audit log** of every sign-in and action, readable at `/api/admin/audit`.

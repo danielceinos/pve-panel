@@ -30,6 +30,11 @@ test("another customer's server answers 404 everywhere, like a server that doesn
     ['get', '/api/vms/101/tailscale'],
     ['post', '/api/vms/101/resize', { cores: 4 }],
     ['post', '/api/vms/101/reinstall', { templateId: 9000 }],
+    ['get', '/api/vms/101/uploads'],
+    ['post', '/api/vms/101/uploads', { folder: '/root', files: [{ name: 'x', size: 1 }] }],
+    ['put', '/api/vms/101/uploads/0123456789abcdef/0?offset=0', Buffer.from('x')],
+    ['post', '/api/vms/101/uploads/0123456789abcdef/0'],
+    ['del', '/api/vms/101/uploads/0123456789abcdef'],
   ];
   for (const [m, p, b] of probes) {
     const r = await tom[m](p, b);

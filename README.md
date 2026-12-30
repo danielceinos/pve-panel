@@ -119,6 +119,7 @@ PVE Panel was built with substantial help from an AI assistant (**Claude by Anth
 - Display CPU, memory, disk and network usage graphs
 - Create, restore and delete snapshots (optionally including RAM)
 - Launch an integrated browser console
+- Drop files on a server's page to copy them into the server
 - Create new servers from administrator-approved templates
 - Reinstall self-created servers from a template (same name, size and network address)
 - Resize self-created servers within their plan (CPU, memory, disk)
@@ -307,7 +308,7 @@ Add only what you use. The **Setup check** in the admin portal checks exactly th
 | Basics | `/pool/customers` | `VM.Audit VM.PowerMgmt VM.Console VM.Snapshot VM.Snapshot.Rollback VM.GuestAgent.Audit`¹ |
 | Customers create servers | `/pool/customers`, `/pool/templates`, `/storage/<disk storage>` | see above |
 | Containers from images (LXC) | `/storage/<image storage>` (e.g. `/storage/local`) | `Datastore.Audit` |
-| Windows templates, Tailscale, Windows updates | `/pool/customers` | `VM.GuestAgent.Unrestricted`¹ |
+| Windows templates, Tailscale, Windows updates, file uploads | `/pool/customers` | `VM.GuestAgent.Unrestricted`¹ |
 | Customer networks | `/sdn` (inherited by `/sdn/zones/<zone>`) | `SDN.Audit SDN.Allocate SDN.Use` |
 | WireGuard VPN | `/vms/<gateway VMID>` | `VM.Audit VM.GuestAgent.Unrestricted`¹ |
 | Backups | `/pool/customers`, `/storage/<backup storage>` | `VM.Backup VM.Config.HWType VM.Config.CDROM` · `Datastore.AllocateSpace Datastore.Audit` |
@@ -831,6 +832,22 @@ Details: [Windows updates](https://sebastianflint.github.io/pve-panel/docs/featu
 
 ---
 
+## 📁 File uploads
+
+Customers drop files anywhere on a server's page, and they land **inside the server**, in the folder they choose:
+
+- works for Linux and Windows VMs through the QEMU guest agent — no network connection to the server needed
+- progress per file, cancel, try again; goes on by itself after a lost connection
+- asks before replacing files; a half-finished file never appears under its real name
+- up to 1 GB per file (`UPLOAD_MAX_MB`, `0` = off); every upload is in the activity log
+- not for containers (no guest agent); Red Hat, AlmaLinux and similar systems need a one-time setting
+
+Extra right: `VM.GuestAgent.Unrestricted` on the customer pool (Proxmox VE 8: `VM.Monitor`). Uploads write with administrator rights inside the server — switch them off if customers must not be administrators of the servers you assign.
+
+Details: [File uploads](https://sebastianflint.github.io/pve-panel/docs/features/file-uploads).
+
+---
+
 ## ⏳ Server expiry
 
 Opt-in end dates for **single customers or servers** — trials, test servers, courses:
@@ -957,7 +974,7 @@ Besides VM templates, customers can create **containers** straight from the imag
 - always **unprivileged**; sign-in as `root` with password and/or SSH key
 - joins the customer's private network and is **isolated like a VM** (firewall, IP and MAC filter)
 - counted against the plan; resize, reinstall, snapshots, console, backups and restores work
-- not for containers: Windows, Tailscale and Windows updates through the panel (no guest agent)
+- not for containers: Windows, file uploads, Tailscale and Windows updates through the panel (no guest agent)
 
 Extra right: `Datastore.Audit` on the storage with the images (e.g. `/storage/local`).
 
@@ -1266,12 +1283,15 @@ Only these file names (`logo.*`, `os-windows.*`, `os-linux.*`) are served, with 
 │   ├── oidc.js
 │   ├── vpn.js
 │   ├── agent.js
+│   ├── uploads.js
+│   ├── uploadscripts.js
 │   ├── version.js
 │   ├── mail.js
 │   ├── invite.js
 │   ├── secrets.js
 │   └── routes/
 │       ├── vms.js
+│       ├── uploads.js
 │       ├── console.js
 │       ├── vpn.js
 │       ├── mcp.js
@@ -1341,6 +1361,9 @@ Only these file names (`logo.*`, `os-windows.*`, `os-linux.*`) are served, with 
 | `POST` | `/api/vpn/devices` | Add VPN device |
 | `DELETE` | `/api/vpn/devices/:id` | Remove VPN device |
 | `GET/POST/DELETE` | `/api/vms/:vmid/tailscale` | Manage Tailscale |
+| `GET/POST` | `/api/vms/:vmid/uploads` | File uploads: suggested folder and limits / start |
+| `PUT/POST` | `/api/vms/:vmid/uploads/:id/:n` | Send a block of a file / finish the file |
+| `DELETE` | `/api/vms/:vmid/uploads/:id` | End an upload |
 | `GET/POST` | `/api/account/2fa/...` | Manage 2FA |
 | `GET/POST/PATCH/DELETE` | `/api/account/passkeys/...` | Manage passkeys |
 | `GET/POST` | `/api/account/mcp-tokens` | List or create MCP tokens |
@@ -1447,6 +1470,7 @@ Every change is tested on GitHub; releases are only published when all tests pas
 | MCP | personal tokens, Bearer auth, JSON-RPC methods, ownership and plan checks on tools |
 | Expiry | rules, reminders, stop, self-extension, grace period, deletion, and the safety rules |
 | Windows updates | checks, snapshot, progress, restarts in between, waiting for a restart, error messages, background tracking |
+| File uploads | contents, names, permissions, replacing, cancelling, lost connections, full disks, files in use; real drag events in the browser |
 | API | the real panel against a simulated Proxmox: sign-in & 2FA, ownership, provisioning, networks, plan limits, reinstall, resize, email & invitations, VPN, Tailscale, customer deletion |
 | Browser | Playwright: sign-in, overview, server page, creating a server, admin views |
 

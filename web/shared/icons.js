@@ -15,6 +15,7 @@ const paths = {
   chart: '<path d="M4 19h16"/><path d="M6 15l4-5 3.5 3L19 6"/>',
   trash: '<path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5"/>',
   download: '<path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/>',
+  upload: '<path d="M12 15.5v-11M7 9l5-5 5 5M5 20h14"/>',
   logout: '<path d="M14 4.5h4.5v15H14"/><path d="M10 8l-4 4 4 4M6 12h9.5"/>',
   back: '<path d="M14.5 6l-6 6 6 6"/>',
   menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',

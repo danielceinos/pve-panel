@@ -34,6 +34,7 @@ instead the panel checks whether Tailscale is really connected or disconnected.
 | Servers get no IP address, isolation or outgoing block doesn't work | [Customer networks](networking/customer-networks.md) |
 | VPN device doesn't connect | [WireGuard VPN](networking/wireguard-vpn.md) |
 | Windows server stops at the welcome screens, template issues | [Templates](guides/templates.md) |
+| Files can't be uploaded to a server, Red Hat and AlmaLinux servers | [File uploads](features/file-uploads.md) |
 | Single sign-on fails ("couldn't be completed in this browser", "unavailable") | [Single sign-on](security/single-sign-on.md) |
 | 2FA codes rejected | [Two-factor authentication](security/two-factor.md) — check the host clock |
 | Portainer container starts without settings | [Prebuilt image and Portainer](installation/prebuilt-image.md) |

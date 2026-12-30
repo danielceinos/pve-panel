@@ -65,6 +65,7 @@ const ACTION_LABELS = {
   backup_restore_failed: 'Restore failed',
   backup_schedule: 'Changed automatic backups',
   backup_file_download: 'Downloaded a file from a backup',
+  file_upload: 'Uploaded a file',
   admin_setup_check: 'Ran the setup check',
   admin_setup_check_settings: 'Changed setup check alerts',
   admin_appearance: 'Changed the color scheme',
@@ -1397,6 +1398,7 @@ export function createAdmin({ root, api, toast, fail, confirmAction, promptText,
                 if (d?.passkey) detail = d.reason ? `passkey: ${d.reason}` : 'with a passkey';
                 if (d?.tool && a.action === 'mcp_tool_call') detail = d.tool;
                 if (d?.name && a.action.startsWith('mcp_token')) detail = d.name;
+                if (d?.file && a.action === 'file_upload') detail = d.file;
               } catch { /* ignore */ }
               return `
               <tr class="${a.action.endsWith('login_failed') || a.action.endsWith('_failed') ? 'row-warn' : ''}">

@@ -88,6 +88,10 @@ export const config = {
   tailscale: {
     enabled: process.env.TAILSCALE_ENABLED === 'true',
   },
+  // Files dropped on a server's page are copied into it (guest agent)
+  uploads: {
+    maxMb: Number(process.env.UPLOAD_MAX_MB || 1024),        // per file; 0 = off
+  },
   windows: {
     // How long Windows may sit at its setup (OOBE) screens before creation fails
     oobeTimeoutMs: Number(process.env.WINDOWS_OOBE_TIMEOUT_MINUTES || 15) * 60_000,
@@ -110,6 +114,8 @@ if (config.vpn.enabled) {
   if (!/^[^\s:]+:\d+$/.test(config.vpn.endpoint)) throw new Error('VPN_ENDPOINT must look like vpn.example.com:51820');
   if (!/^\d{1,3}\.\d{1,3}$/.test(config.vpn.prefix)) throw new Error('VPN_NET_PREFIX must look like 10.101');
 }
+
+if (!(config.uploads.maxMb >= 0)) throw new Error('UPLOAD_MAX_MB must be a number of megabytes, e.g. 1024 (0 = off)');
 
 for (const cidr of config.network.blockedNets) {
   if (!/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/.test(cidr)) {

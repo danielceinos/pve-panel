@@ -105,6 +105,17 @@ test('missing privileges are named, with the command that adds them', async () =
   }
 });
 
+test('a right that only uploads need is a warning', async () => {
+  const basic = await startStack({ env: { SETUP_CHECK_HOURS: '0', TAILSCALE_ENABLED: 'false' } });
+  try {
+    basic.mock.perms['/pool/customers'] = basic.mock.perms['/pool/customers'].filter((p) => p !== 'VM.GuestAgent.Unrestricted');
+    const a = await basic.adminSession();
+    const p = find((await a.post('/api/admin/setup-check/run')).json.result, 'perm:/pool/customers');
+    assert.equal(p.status, 'warn');
+    assert.match(p.detail, /VM\.GuestAgent\.Unrestricted \(needed to upload files\)/);
+  } finally { await basic.stop(); }
+});
+
 test('customer isolation: datacenter firewall, VM firewall, panel rules', async () => {
   const lena = await stack.customerWith('lena@example.com', { limits: {} });
   const c = await lena.post('/api/vms', { hostname: 'iso01', templateId: 9000, cores: 1, memoryMb: 1024, diskGb: 10, username: 'u', password: 'supersecret-123' });

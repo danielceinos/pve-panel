@@ -25,6 +25,9 @@ Customer endpoints (session required):
 | POST | `/api/vpn/devices` | Add a device; returns the config and QR code (only time the key is shown) |
 | DELETE | `/api/vpn/devices/:id` | Remove a device |
 | GET/POST/DELETE | `/api/vms/:vmid/tailscale` | Tailscale status / connect (auth key, mode, name) / disconnect |
+| GET/POST | `/api/vms/:vmid/uploads` | Suggested folder and limits / start an upload (folder, file names and sizes) |
+| PUT/POST | `/api/vms/:vmid/uploads/:id/:n` | Send a block of file `n` (`?offset=`, at most 880 KB) / finish the file |
+| DELETE | `/api/vms/:vmid/uploads/:id` | End an upload; files that aren't finished are removed |
 | POST | `/api/auth/2fa/verify`, `/api/auth/2fa/setup`, `/api/auth/2fa/activate` | Second sign-in step: code, or forced setup |
 | GET/POST | `/api/account/2fa`, `…/setup`, `…/activate`, `…/disable`, `…/recovery-codes` | Manage your own 2FA |
 | GET/POST | `/api/account/mcp-tokens` | List or create MCP tokens (the token is returned once) |

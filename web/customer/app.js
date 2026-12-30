@@ -8,6 +8,7 @@ import { signInSecondStep, renderSecurity } from '/shared/twofa.js';
 import { prepareSignIn, resumeSso } from '/shared/signin.js';
 import { renderPasskeys } from '/shared/passkeys.js';
 import { renderMcpTokens } from '/shared/mcp.js';
+import { renderFiles, watchDrops, uploading, clearUploads } from '/uploads.js';
 
 const brandReady = applyBrand();
 document.querySelectorAll('[data-brand-mark]').forEach((el) => { el.innerHTML = brandMark(32); });
@@ -52,6 +53,7 @@ const signInReady = prepareSignIn($('#login-form'), {
 
 async function showLogin() {
   clearInterval(state.poll);
+  clearUploads();
   $('#app-view').hidden = true;
   $('#login-view').hidden = false;
   resetLogin();
@@ -101,6 +103,8 @@ $('#login-form').addEventListener('submit', async (e) => {
 });
 
 $('#logout').addEventListener('click', async () => {
+  if (uploading() && !(await confirmAction('Sign out now? Files that are still being uploaded are cancelled.', 'Sign out'))) return;
+  clearUploads();
   await api('/api/auth/logout', { method: 'POST' }).catch(() => {});
   state.selected = null;
   state.view = 'overview';
@@ -309,6 +313,8 @@ function renderPending(vm) {
     </div>`;
 }
 
+const takesFiles = (vm) => state.account.uploads && vm.type !== 'lxc';
+
 function renderDetail() {
   const vm = state.detail;
   const busy = state.busy.has(vm.vmid);
@@ -321,6 +327,7 @@ function renderDetail() {
     vm.memoryMb ? `${bytes(vm.memoryMb * 1024 * 1024)} memory` : null,
   ].filter(Boolean).join(', ');
   const tabs = [['overview', 'Overview', 'chart'], ['snapshots', 'Snapshots', 'camera'], ['console', 'Console', 'terminal']];
+  if (takesFiles(vm)) tabs.push(['files', 'Files', 'upload']);
   if (state.account.tailscale && vm.type !== 'lxc') tabs.push(['remote', 'Remote access', 'link']);
   if (state.account.backups) tabs.push(['backups', 'Backups', 'archive']);
   if (vm.osFamily === 'windows') tabs.push(['updates', 'Updates', 'download']);
@@ -358,6 +365,7 @@ function renderTab() {
   if (state.tab === 'overview') renderOverview(body);
   if (state.tab === 'snapshots') renderSnapshots(body);
   if (state.tab === 'console') renderConsole(body);
+  if (state.tab === 'files') renderFiles(body, state.detail);
   if (state.tab === 'remote') renderRemote(body);
   if (state.tab === 'updates') renderUpdates(body);
   if (state.tab === 'backups') { state.browse = null; renderBackups(body); }
@@ -528,6 +536,20 @@ function renderConsole(body) {
     <button class="btn primary" id="open-console" ${running ? '' : 'disabled'}>${icon('terminal')}<span>Open console</span></button>
     ${running ? '' : '<p class="muted">Start the server to open its console.</p>'}`;
 }
+
+// ---------- files -------------------------------------------------------------
+watchDrops({
+  target: () => {
+    const vm = state.detail;
+    const shown = !$('#app-view').hidden && $('#tab-body') && vm?.vmid === state.selected;
+    return shown && takesFiles(vm) ? vm : null;
+  },
+  openTab: () => {
+    if (state.tab === 'files') return;
+    state.tab = 'files';
+    renderDetail();
+  },
+});
 
 // ---------- remote access (Tailscale) ---------------------------------------
 async function renderRemote(body) {

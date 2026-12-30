@@ -5,8 +5,9 @@ sidebar_position: 1
 
 **Linux templates (cloud-init):** a cloud-init drive and a cloud image that runs
 cloud-init (for example the official Debian or Ubuntu cloud images). Install
-`qemu-guest-agent` if customers should see IP addresses. In the admin interface,
-set the template's setup to "Cloud-init (Linux)".
+`qemu-guest-agent` if customers should see IP addresses or
+[upload files](../features/file-uploads.md). In the admin interface, set the
+template's setup to "Cloud-init (Linux)".
 
 **Windows templates (guest agent, no cloud-init needed):**
 
@@ -114,9 +115,9 @@ Resize, reinstall (with a container image; the MAC address and so usually the IP
 address stay), snapshots, the browser console, backups and restores work like for VMs.
 Changes to CPU and memory apply to a running container right away.
 
-**Not for containers:** Windows, own kernel modules, Tailscale and Windows updates
-through the panel (both need the QEMU guest agent; customers can install Tailscale in
-a container themselves if you allow `/dev/net/tun`), and a snapshot with RAM.
+**Not for containers:** Windows, own kernel modules, file uploads, Tailscale and Windows
+updates through the panel (all three need the QEMU guest agent; customers can install
+Tailscale in a container themselves if you allow `/dev/net/tun`), and a snapshot with RAM.
 
 **Images on a node's local storage** exist only on that node, so containers from them
 are created there. Images on shared storage (NFS, CephFS) can be used on every node.

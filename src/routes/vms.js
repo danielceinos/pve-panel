@@ -14,6 +14,7 @@ import { versionInfo } from '../version.js';
 import { containerIps } from '../containers.js';
 import { expiryInfo, expirySettings, customerExtend } from '../expiry.js';
 import { updateInfo, startUpdates, refreshForServer } from '../winupdate.js';
+import { uploadsEnabled } from '../uploads.js';
 import {
   backupInfo, backupsAvailableFor, startBackup, startRestore, deleteBackup, setSchedule, listFiles, downloadFile,
 } from '../backups.js';
@@ -46,7 +47,7 @@ function notFound() {
  * the cluster. Unknown and not-owned both return 404 so customers can't
  * probe for other people's VMIDs.
  */
-async function ownedGuest(req) {
+export async function ownedGuest(req) {
   const vmid = Number(req.params.vmid);
   if (!Number.isInteger(vmid) || vmid < 100) throw notFound();
   const row = ownedByUser.get(vmid, req.account.id);
@@ -169,7 +170,8 @@ export default async function vmRoutes(app) {
     // Version number only; commit, build date and update status stay admin-only.
     const panelVersion = config.showVersionToCustomers ? versionInfo.version : null;
     const backups = backupsAvailableFor(a.id);
-    if (!a.can_create) return { canCreate: false, network, vpn, tailscale, panelVersion, backups };
+    const uploads = uploadsEnabled();
+    if (!a.can_create) return { canCreate: false, network, vpn, tailscale, panelVersion, backups, uploads };
     return {
       canCreate: true,
       limits: limitsOf(a),
@@ -180,6 +182,7 @@ export default async function vmRoutes(app) {
       tailscale,
       panelVersion,
       backups,
+      uploads,
     };
   });
 

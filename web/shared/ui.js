@@ -12,12 +12,15 @@ let onUnauthorized = () => {};
 /** Called when the session has expired (any 401 except from the login call). */
 export function setUnauthorizedHandler(fn) { onUnauthorized = fn; }
 
-export async function api(path, { method = 'GET', body } = {}) {
+/** `body`: an object, sent as JSON, or an ArrayBuffer, sent as it is. Errors carry the HTTP `status`. */
+export async function api(path, { method = 'GET', body, signal } = {}) {
+  const raw = body instanceof ArrayBuffer;
   const res = await fetch(path, {
     method,
     credentials: 'same-origin',
-    headers: body ? { 'Content-Type': 'application/json' } : {},
-    body: body ? JSON.stringify(body) : undefined,
+    headers: body ? { 'Content-Type': raw ? 'application/octet-stream' : 'application/json' } : {},
+    body: body && !raw ? JSON.stringify(body) : body,
+    signal,
   });
   // Sign-in steps answer 401 for wrong input (password, 2FA code); only other
   // requests mean the session has ended.
@@ -26,7 +29,7 @@ export async function api(path, { method = 'GET', body } = {}) {
     throw new SignedOut();
   }
   const data = res.status === 204 ? null : await res.json().catch(() => null);
-  if (!res.ok) throw new Error(data?.error || `Request failed (${res.status})`);
+  if (!res.ok) throw Object.assign(new Error(data?.error || `Request failed (${res.status})`), { status: res.status });
   return data;
 }
 

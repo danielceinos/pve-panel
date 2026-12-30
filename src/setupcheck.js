@@ -21,6 +21,7 @@ import { versionInfo, updateStatus } from './version.js';
 import { emailConfigured, sendMail, setupCheckMessage } from './mail.js';
 import { backupSettings, backupStorages } from './backups.js';
 import { containerImages, imageFile } from './containers.js';
+import { uploadsEnabled } from './uploads.js';
 
 export const GROUPS = [
   ['proxmox', 'Proxmox connection'],
@@ -184,6 +185,7 @@ async function requirements(ctx) {
   if (config.tailscale.enabled) execNeeds.push('Tailscale');
   if (ctx.windowsServers && updatesEnabled()) execNeeds.push('Windows updates');
   if (execNeeds.length) poolPrivs.push([agentExec, execNeeds.join(', ')]);
+  if (uploadsEnabled()) poolPrivs.push([agentExec, 'upload files', 'warn']);
   const backups = backupSettings();
   if (backups.enabled && backups.storage) {
     poolPrivs.push(['VM.Backup', 'back up and restore']);

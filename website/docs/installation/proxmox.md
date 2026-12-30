@@ -17,7 +17,7 @@ interface checks exactly these rights and shows the command for anything missing
 | | `/pool/templates` | PanelCustomer (needs `VM.Audit VM.Clone`) |
 | | `/storage/<disk storage>` | PanelCustomer (needs `Datastore.AllocateSpace Datastore.Audit`) |
 | Containers from images (LXC) | `/storage/<image storage>`, e.g. `/storage/local` | PanelImages: `Datastore.Audit` (plus "create servers") |
-| Windows templates, Tailscale, Windows updates | `/pool/customers` | + guest agent commands² |
+| Windows templates, Tailscale, Windows updates, file uploads | `/pool/customers` | + guest agent commands² |
 | Customer networks (`CUSTOMER_NETWORKS=true`) | `/sdn` (covers `/sdn/zones/<zone>`) | PanelNetwork: `SDN.Audit SDN.Allocate SDN.Use` |
 | WireGuard VPN (`VPN_ENABLED=true`) | `/vms/<gateway VMID>` | PanelGateway: `VM.Audit` + guest agent commands² |
 | Backups | `/pool/customers` | + `VM.Backup VM.Config.HWType VM.Config.CDROM` (and the `VM.Config.*` of "create servers") |
@@ -96,11 +96,12 @@ pveum acl modify /storage/local --users panel@pve --roles PanelImages
 pveum acl modify /storage/local-lvm --users panel@pve --roles PanelCustomer
 ```
 
-## Guest agent commands: Windows, Tailscale, Windows updates
+## Guest agent commands: Windows, Tailscale, Windows updates, uploads
 
 Needed when you offer **Windows templates** (password and computer name are set
-through the guest agent), when **Tailscale** is on (`TAILSCALE_ENABLED=true`), or for
-**Windows updates** through the panel:
+through the guest agent), when **Tailscale** is on (`TAILSCALE_ENABLED=true`), for
+**Windows updates** through the panel, or for [**file uploads**](../features/file-uploads)
+(on by default; `UPLOAD_MAX_MB=0` switches them off):
 
 ```bash
 # Proxmox VE 9
@@ -108,8 +109,8 @@ pveum role modify PanelCustomer --append 1 --privs "VM.GuestAgent.Unrestricted"
 # Proxmox VE 8: VM.Monitor (already in the role if you used it for the basics)
 ```
 
-This lets the panel run commands inside the customer servers through the guest agent.
-Keep the API token secret.
+This lets the panel run commands and write files inside the customer servers through the
+guest agent. Keep the API token secret.
 
 ## Customer networks (SDN)
 

@@ -45,9 +45,10 @@ export class Session {
 
   async req(method, p, body) {
     const headers = {};
-    if (body !== undefined) headers['content-type'] = 'application/json';
+    const raw = Buffer.isBuffer(body);
+    if (body !== undefined) headers['content-type'] = raw ? 'application/octet-stream' : 'application/json';
     if (this.cookies.size) headers.cookie = [...this.cookies].map(([k, v]) => `${k}=${v}`).join('; ');
-    const res = await fetch(this.base + p, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), redirect: 'manual' });
+    const res = await fetch(this.base + p, { method, headers, body: body === undefined || raw ? body : JSON.stringify(body), redirect: 'manual' });
     for (const c of res.headers.getSetCookie?.() ?? []) {
       const [pair, ...attrs] = c.split(';');
       const [k, ...v] = pair.split('=');

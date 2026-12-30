@@ -17,8 +17,9 @@ for (const mode of ['light', 'dark']) {
     await customer.request.post(`${C()}/api/auth/login`, { data: { email: 'lena@example.com', password: 'another-long-password' } });
     const visitor = await (await browser.newContext({ colorScheme: mode })).newPage();
 
-    // the Backups tab is measured too
+    // the Backups tab is measured too, and the Files tab, which needs a running server
     await admin.request.put(`${A()}/api/admin/settings/backups`, { data: { enabled: true, storage: 'pbs' } });
+    await customer.request.post(`${C()}/api/vms/101/power/start`);
     const problems = [];
     const check = async (page, scheme, where) => {
       for (const p of await page.evaluate(audit)) problems.push(`${scheme}/${mode} ${where}: “${p.text}” ${p.ratio}:1 (needs ${p.need}:1)`);
@@ -44,6 +45,14 @@ for (const mode of ['light', 'dark']) {
         await customer.locator('[data-tab=backups]').click();
         await expect(customer.locator('#backup-schedule')).toBeVisible();
         await check(customer, scheme, 'backups');
+
+        await customer.locator('[data-tab=files]').click();
+        // the same name twice: one file arrives, the other one shows a problem
+        const upload = { name: `${scheme}-${mode}.txt`, mimeType: 'text/plain', buffer: Buffer.from('x') };
+        await customer.locator('.drop-area [type=file]').setInputFiles([upload, upload]);
+        await expect(customer.locator('.upload-list .warn-text')).toBeVisible();
+        await expect(customer.locator('.upload-list .muted')).toContainText('1 B');
+        await check(customer, scheme, 'files');
 
         await customer.locator('#nav-account').click();
         await expect(customer.locator('.security-card').first()).toBeVisible();

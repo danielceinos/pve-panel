@@ -22,6 +22,7 @@ state, and VPN access. Below it, the server list with live CPU and memory use.
 - **Snapshots:** create (optionally including RAM), roll back, delete — up to the
   configured maximum
 - **Console:** a browser console through the panel; sessions are single-use and short-lived
+- **Files:** drop files on the page to copy them into the server ([File uploads](file-uploads.md))
 - **Remote access:** connect the server to the customer's own Tailscale account
   ([Tailscale](../networking/tailscale.md))
 - **Change size / Reinstall / Delete** for servers the customer created

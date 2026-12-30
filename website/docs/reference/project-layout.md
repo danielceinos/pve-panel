@@ -11,6 +11,7 @@ src/
   pve.js             Proxmox API client and node lookup
   auth.js            sign-in, session cookie, auth guards
   routes/vms.js      customer API: list, detail, power, graphs, snapshots, tasks
+  routes/uploads.js  customer API: files dropped on a server's page
   routes/console.js  VNC ticket + websocket proxy to Proxmox
   routes/mcp.js      MCP server (/mcp) and personal token endpoints
   routes/admin.js    admin API: users, limits, assignments, templates, audit log
@@ -24,12 +25,15 @@ src/
   oidc.js            single sign-on: discovery, PKCE/PAR, token checks, account linking
   version.js         running version (build stamps) and the GitHub release check
   vpn.js             central WireGuard gateway: devices, keys, gateway sync
-  agent.js           running commands in VMs through the guest agent
+  agent.js           running commands and writing files in VMs through the guest agent
+  uploads.js         file uploads: takes blocks from the browser, writes them into the VM
+  uploadscripts.js   what uploads run inside Linux and Windows VMs
 docs/
   windows/unattend.xml     sysprep answer file for Windows templates
   vpn/setup-gateway.sh     one-time setup of the WireGuard gateway VM
 web/
-  customer/          customer panel (served on PORT); netmap.js draws the network map
+  customer/          customer panel (served on PORT); netmap.js draws the network map,
+                     uploads.js is the Files tab
   admin/             admin interface (served on ADMIN_PORT)
   shared/            styles, icons (icons.js) and helpers used by both
 scripts/             user:create, vm:assign, user:reset-2fa and db:backup CLI helpers

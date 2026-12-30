@@ -9,11 +9,15 @@
 //   /__tsapprove/<vmid>          approve the Tailscale subnet route
 //   /__tsowner/<vmid>            Tailscale logout refused (Windows profile owner)
 //   /__recovery/<vmid>           a Recovery partition blocks extending C:
+//   /__guest/<vmid>              { home }: where uploads to a Linux VM really go (mock-guest.mjs)
 //   /__sdn, /__vms, /__gw        inspect state
 // Setup check: `perms` (path -> privileges, inherited by sub-paths), `cluster`
 // (datacenter firewall), `storageStatus`; tests change them directly.
+// Uploads: `guest(vmid)` is the VM's disk; `vm.agentError` = [status, message] makes its
+// agent refuse everything.
 import http from 'node:http';
 import { WebSocketServer } from 'ws';
+import { linuxGuest, windowsGuest, uploadStep } from './mock-guest.mjs';
 
 const debug = process.env.MOCK_PVE_DEBUG === '1';
 // Debug output: values from requests are flattened to one line, so they can't fake log lines.
@@ -41,6 +45,12 @@ export async function startMockPve({ port = 0 } = {}) {
   const send = (res, data, code=200, msg) => { res.writeHead(code, msg || '', {'content-type':'application/json'}); res.end(JSON.stringify({data, message: msg})); };
   const body = (req) => new Promise(r => { let b=''; req.on('data',c=>b+=c); req.on('end',()=>r(Object.fromEntries(new URLSearchParams(b)))); });
   const destroyed = []; // DELETE calls, for assertions
+  const guests = new Map(); // vmid -> disk, for uploads
+  const guest = (vmid) => {
+    if (!guests.has(vmid)) guests.set(vmid, /^w/.test(vms.get(vmid).cfg.ostype ?? '') ? windowsGuest() : linuxGuest());
+    return guests.get(vmid);
+  };
+  const writes = { now: 0, most: 0 }; // agent/file-write calls at the same time
 
   const tsApproved = new Set();
   // Container images on the "local" storage, and every container create/restore call
@@ -195,6 +205,7 @@ export async function startMockPve({ port = 0 } = {}) {
     if (p.startsWith('/__flaky/')) { const [, , v, n] = p.split('/'); flaky.set(Number(v), Number(n)); return send(res, 'ok'); }
     if (p.startsWith('/__tsapprove/')) { tsApproved.add(Number(p.split('/')[2])); return send(res, 'approved'); }
     if (p === '/__vms') return send(res, [...vms.keys()]);
+    if (p.startsWith('/__guest/')) return send(res, { home: guest(Number(p.split('/')[2])).home });
     if (p.startsWith('/__clearfw/')) { const v = vms.get(Number(p.split('/')[2])); v.fwRules = (v.fwRules ?? []).filter(r => r.type !== 'out'); return send(res, 'cleared'); }
     if (p === '/cluster/nextid') { const want = u.searchParams.get('vmid'); if (want) return vms.has(Number(want)) ? send(res,null,400,`VM ${want} already exists`) : send(res, want); let id=100; while (vms.has(id)) id++; return send(res, String(id)); }
     if (p === '/nodes') return send(res, [{ node: 'pve1', status: 'online' }]);
@@ -357,11 +368,30 @@ export async function startMockPve({ port = 0 } = {}) {
       if (rest === '/firewall/options' && req.method === 'GET') return send(res, vm.fwOptions ?? {});
       if (req.method !== 'GET') log('FW', vmid, req.method, rest, JSON.stringify(b)); return send(res, req.method==='GET' ? [] : null); }
     if (rest === '/agent/ping') { if (vm.status==='running' && Date.now()-(started.get(vmid) ?? 0) > 2000) return send(res,{}); return send(res,null,500,'QEMU guest agent is not running'); }
+    if (rest.startsWith('/agent/') && vm.agentError) return send(res, null, ...vm.agentError);
+    if (rest === '/agent/file-write') {
+      const raw = await new Promise((r) => { let x = ''; req.on('data', (c) => { x += c; }); req.on('end', () => r(x)); });
+      if (raw.length > 64 * 1024) return send(res, null, 501, 'for data too large'); // Proxmox before libpve-http-server-perl 5.2.1
+      const b = new URLSearchParams(raw);
+      if (b.get('content').length > 60 * 1024) return send(res, null, 400, 'Parameter verification failed.');
+      writes.now += 1; writes.most = Math.max(writes.most, writes.now);
+      await new Promise((r) => { setTimeout(r, 3); });
+      writes.now -= 1;
+      if (vm.status !== 'running') return send(res, null, 500, `VM ${vmid} is not running`);
+      try { guest(vmid).write(b.get('file'), Buffer.from(b.get('content'), b.get('encode') === '0' ? 'base64' : 'utf8')); }
+      catch (err) { return send(res, null, 500, `Agent error: failed to open file '${b.get('file')}' (mode: 'wb'): ${err.message}`); }
+      return send(res, null);
+    }
     if (rest === '/agent/set-user-password') { await body(req); log('AGENT set-user-password (reports OK, changes nothing)', vmid); return send(res,{}); }
     if (rest === '/agent/exec') { const b = new URLSearchParams(await new Promise(r=>{let x='';req.on('data',c=>x+=c);req.on('end',()=>r(x));})); const cmd = b.getAll('command'); const stdin = b.get('input-data');
       log('AGENT EXEC', vmid, JSON.stringify(cmd)); const pid = ++pidSeq; const script = cmd.join(' ');
       const encIdx = cmd.indexOf('-EncodedCommand'); const decoded = encIdx >= 0 ? Buffer.from(cmd[encIdx+1], 'base64').toString('utf16le') : '';
       if (decoded) log('AGENT SCRIPT', vmid, decoded.includes('Set-NetIPInterface') ? '[reset network to DHCP]' : decoded.includes('Get-NetIPAddress') ? '[list IPv4]' : decoded.slice(0,60));
+      if (uploadStep(decoded || cmd[2])) {
+        const e = { at: Infinity, script: decoded || cmd[2] }; execs.set(String(pid), e); // Infinity: still running
+        Promise.resolve(guest(vmid).run(e.script, stdin)).then((r) => Object.assign(e, r, { at: 0 }));
+        return send(res, { pid });
+      }
       if (cmd[0] === '/bin/bash' && vmid !== 150) {
         const t = tailscaleExec(vm, vmid, cmd[2], stdin) ?? { out: '', code: 1, err: 'unknown command' };
         const pid = ++pidSeq; execs.set(String(pid), { out: t.out, at: Date.now(), code: t.code, err: t.err, script: cmd[2] }); return send(res, { pid });
@@ -445,11 +475,11 @@ export async function startMockPve({ port = 0 } = {}) {
   return {
     url: `http://127.0.0.1:${actualPort}`,
     port: actualPort,
-    vms, sdn, gwFiles, destroyed, perms, cluster, storageStatus, backups, ctImages, ctCreates,
+    vms, sdn, gwFiles, destroyed, perms, cluster, storageStatus, backups, ctImages, ctCreates, guest, writes,
     /** GET a control endpoint, e.g. control('/__lose/104/1') */
     control: (p) => fetch(`http://127.0.0.1:${actualPort}/api2/json${p}`, {
       headers: { authorization: 'PVEAPIToken=panel@pve!panel=x' },
     }).then((r) => r.json()).then((j) => j.data),
-    close: () => new Promise((resolve) => { wss.close(); srv.closeAllConnections?.(); srv.close(() => resolve()); }),
+    close: () => new Promise((resolve) => { for (const g of guests.values()) g.remove(); wss.close(); srv.closeAllConnections?.(); srv.close(() => resolve()); }),
   };
 }

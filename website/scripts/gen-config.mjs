@@ -19,6 +19,7 @@ const TOPICS = [
   ['WireGuard VPN', /^VPN_/],
   ['Tailscale', /^TAILSCALE_/],
   ['Windows and guest agent', /^(WINDOWS_|AGENT_|WINUPDATE_)/],
+  ['File uploads', /^UPLOAD_/],
   ['Limits', /^MAX_/],
   ['Branding and versions', /^(PANEL_NAME|BRANDING_DIR|SHOW_VERSION_TO_CUSTOMERS|UPDATE_CHECK)/],
   ['Server expiry', /^EXPIRY_/],

@@ -18,6 +18,7 @@ import { startSetupCheckScheduler } from './setupcheck.js';
 import { startBackupScheduler } from './backups.js';
 import authPlugin from './auth.js';
 import vmRoutes from './routes/vms.js';
+import uploadRoutes from './routes/uploads.js';
 import consoleRoutes from './routes/console.js';
 import vpnRoutes from './routes/vpn.js';
 import mcpRoutes from './routes/mcp.js';
@@ -136,6 +137,7 @@ const customer = await buildServer('customer', async (app) => {
   await app.register(websocket, { options: { maxPayload: 16 * 1024 * 1024 } });
   await app.register(authPlugin, { scope: 'customer' });
   await app.register(vmRoutes);
+  await app.register(uploadRoutes);
   await app.register(consoleRoutes);
   await app.register(vpnRoutes);
   await app.register(mcpRoutes);
