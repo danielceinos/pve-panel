@@ -7,7 +7,7 @@ import {
 import {
   limitsOf, usageOf, offeredTemplates, createServer, deleteServer, reinstallServer, resizeServer,
 } from '../provision.js';
-import { networkOf, checkGuestNetwork, requireNetworkMode } from '../network.js';
+import { networkOf, checkGuestNetwork } from '../network.js';
 import { vpnInfoFor } from '../vpn.js';
 import { tailscaleStatus, connectTailscale, disconnectTailscale } from '../tailscale.js';
 import { versionInfo } from '../version.js';
@@ -607,7 +607,6 @@ export default async function vmRoutes(app) {
     if (!SNAPSHOT_NAME.test(req.params.name)) return reply.code(400).send({ error: 'Invalid snapshot name' });
     const upid = await guardedTask(row, guest, () => pve.post(`${path}/snapshot/${req.params.name}/rollback`), async () => {
       if (row.expired_at) throw Object.assign(new Error('This server has expired. Extend it first.'), { statusCode: 403 });
-      if (!requireNetworkMode(row)) return;
       // A RAM snapshot can start immediately, regardless of the start option.
       const saved = await pve.get(`${path}/snapshot/${req.params.name}/config`);
       if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {

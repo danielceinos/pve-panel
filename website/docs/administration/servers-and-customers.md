@@ -9,6 +9,12 @@ Deleting stops the server if needed and removes it with its disks and snapshots
 (type the server ID to confirm). Unassigned servers, templates and the VPN gateway
 can't be controlled or deleted from the panel.
 
+Before passing a server to another customer, stop it, remove the previous
+customer's credentials and remote access, and place all of its network interfaces
+on the intended network in Proxmox. The panel refuses an assignment while a
+network interface is still on another customer's private network. Transferred
+servers are treated as manually assigned, so the provider manages their isolation.
+
 **Deleting a customer** removes everything that belongs to them, in the
 background: their servers are stopped and deleted, their VPN devices removed from
 the gateway, their private VNet and subnet deleted from Proxmox (SDN applied),

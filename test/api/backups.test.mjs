@@ -103,10 +103,19 @@ test('only verified backups of the current assignment are visible', async () => 
   }
   const own = i.backups[0].id;
   const oldAssignment = dbh.prepare('SELECT assignment_token FROM vms WHERE vmid = ?').get(vmid).assignment_token;
-  await admin.put(`/api/admin/vms/${vmid}`, { userId: tom.userId });
+  // Move the guest out of its former customer's network before transferring it.
+  const guest = stack.mock.vms.get(vmid);
+  const originalNic = guest.cfg.net0;
+  const blocked = await admin.put(`/api/admin/vms/${vmid}`, { userId: tom.userId });
+  assert.equal(blocked.status, 409, blocked.text);
+  guest.cfg.net0 = originalNic.replace('bridge=cu0001', 'bridge=operator-isolated');
+  assert.equal((await admin.put(`/api/admin/vms/${vmid}`, { userId: tom.userId })).status, 200);
   assert.equal((await lena.get(`/api/vms/${vmid}/backups`)).status, 404);
   assert.deepEqual((await info(tom)).backups, []);
-  await admin.put(`/api/admin/vms/${vmid}`, { userId: lena.userId });
+  assert.equal((await admin.put(`/api/admin/vms/${vmid}`, { userId: lena.userId })).status, 200);
+  guest.cfg.net0 = originalNic;
+  // Resume the original managed lifecycle for the tests of creation and deletion.
+  dbh.prepare('UPDATE vms SET created_by_customer = 1 WHERE vmid = ?').run(vmid);
   assert.notEqual(dbh.prepare('SELECT assignment_token FROM vms WHERE vmid = ?').get(vmid).assignment_token, oldAssignment);
   i = await info();
   assert.deepEqual(i.backups, []);

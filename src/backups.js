@@ -13,7 +13,7 @@ import { randomBytes } from 'node:crypto';
 import { db, audit } from './db.js';
 import { config } from './config.js';
 import { pve, clusterGuests, guestPath, waitTask, invalidateGuestCache, PveError, verifyGuestIdentity } from './pve.js';
-import { networkOf, ensureIsolation, checkGuestNetwork, requireNetworkMode } from './network.js';
+import { networkOf, ensureIsolation, checkGuestNetwork, requireNetworkMode, checkNoForeignNetwork, networkDevices } from './network.js';
 import { limitsOf, usageOf, diskTotalGb } from './provision.js';
 import { activeRun as activeWindowsUpdate } from './winupdate.js';
 
@@ -322,12 +322,19 @@ function parseConfig(text) {
 }
 
 async function checkRestorePlan(row, guest, volid) {
+  const saved = parseConfig(await pve.get(`/nodes/${encodeURIComponent(guest.node)}/vzdump/extractconfig`, { volume: volid }));
+  if (!Object.keys(saved).length) throw new BackupError(409, 'Backup configuration is unavailable.');
+  const path = guestPath(guest);
+  const managed = requireNetworkMode(row);
+  await checkNoForeignNetwork(path, row.user_id, saved);
+  if (managed) {
+    const net = networkOf(row.user_id);
+    if (!net) throw new BackupError(409, 'The customer has no private network.');
+    networkDevices(saved, net, guest.type);
+  }
   // Within the plan: the restored size replaces the current one
   if (row.created_by_customer) {
-    const [backupCfg, currentCfg] = await Promise.all([
-      pve.get(`/nodes/${encodeURIComponent(guest.node)}/vzdump/extractconfig`, { volume: volid }).then(parseConfig),
-      pve.get(`${guestPath(guest)}/config`),
-    ]);
+    const currentCfg = await pve.get(`${path}/config`);
     const size = (c) => ({
       cores: (Number(c.cores) || 1) * (Number(c.sockets) || 1), memoryMb: Number(c.memory) || 512, diskGb: diskTotalGb(c),
     });
@@ -337,7 +344,7 @@ async function checkRestorePlan(row, guest, volid) {
       const currentAccount = db.prepare('SELECT * FROM users WHERE id = ?').get(row.user_id);
       if (!currentAccount?.can_create) return;
       const limits = limitsOf(currentAccount);
-      const [b, cur] = [size(backupCfg), size(currentCfg)];
+      const [b, cur] = [size(saved), size(currentCfg)];
       const over = [];
       if (usage.cores - cur.cores + b.cores > limits.cores) over.push('CPU cores');
       if (usage.memoryMb - cur.memoryMb + b.memoryMb > limits.memoryMb) over.push('memory');
@@ -620,7 +627,6 @@ async function runJob(id, { resume = false } = {}) {
     const restoreRow = checkJob(job);
     if (activeWindowsUpdate(job.vmid)) throw new BackupError(409, 'Windows updates are being installed.');
     if (!(resume && job.step === 'Restoring' && job.upid)) {
-      requireNetworkMode(restoreRow);
       await requireVisible(restoreRow, guest, opt.volid);
       await checkRestorePlan(restoreRow, guest, opt.volid);
     }

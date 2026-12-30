@@ -13,7 +13,7 @@
 
 Give users a clean, secure interface to manage **only their own virtual machines and containers** — without exposing the Proxmox VE interface or API credentials.
 
-[![Proxmox VE](https://img.shields.io/badge/Proxmox%20VE-8%20%7C%209-E57000?logo=proxmox&logoColor=white)](https://www.proxmox.com/)
+[![Proxmox VE](https://img.shields.io/badge/Proxmox%20VE-9.2.33%2B-E57000?logo=proxmox&logoColor=white)](https://www.proxmox.com/)
 [![Node.js](https://img.shields.io/badge/Node.js-22.13%2B-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Docker](https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
 [![OIDC](https://img.shields.io/badge/Auth-OIDC%20%2B%202FA-6C63FF)](#-authentication)
@@ -286,7 +286,7 @@ pveum pool modify customers --vms 101,102
 Review direct and inherited access rules. The optional `/vms` grant below lets
 the panel read guest details beyond the customer pool, but does not grant control.
 
-Existing panel assignments need a manual check and reassignment after upgrading. Confirm the guest and its customer in Proxmox first; a matching VMID alone is not enough. Guests without Proxmox identity metadata remain unavailable until an administrator verifies them.
+Existing panel assignments need a manual check and reassignment after upgrading. Confirm the guest and its customer in Proxmox first; a matching VMID alone is not enough. Guests without Proxmox identity metadata remain unavailable until Proxmox provides it and an administrator verifies the assignment.
 
 ### Additional permissions for self-service provisioning
 

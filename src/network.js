@@ -266,16 +266,28 @@ export async function ensureIsolation(path, net) {
 
 export const isolateGuest = ensureIsolation;
 
+export async function checkNoForeignNetwork(path, userId, savedConfig = null) {
+  const foreign = new Set(db.prepare('SELECT vnet FROM networks WHERE user_id IS NOT ?').all(userId).map((row) => row.vnet));
+  if (!foreign.size) return;
+  const configs = savedConfig ? [savedConfig] : await Promise.all([
+    pve.get(`${path}/config`, { current: 1 }), pve.get(`${path}/config`),
+  ]);
+  if (configs.some((cfg) => Object.entries(cfg).some(([key, value]) => /^net\d+$/.test(key)
+      && foreign.has(/(?:^|,)bridge=([^,]+)/.exec(String(value))?.[1])))) {
+    throw isolationError('an interface belongs to a different customer’s network');
+  }
+}
+
 /** Validate an assigned or customer-created guest before it can start. */
 export async function checkGuestNetwork(path, row, savedConfig = null) {
-  if (!requireNetworkMode(row)) return;
+  if (!requireNetworkMode(row)) {
+    await checkNoForeignNetwork(path, row.user_id, savedConfig);
+    return;
+  }
   const net = networkOf(row.user_id);
   if (!net) throw isolationError('the customer has no private network');
   await verifyIsolation(path, net, savedConfig);
 }
-
-// VPN setup must not append rules based on comments or modify running guests.
-export async function ensureVpnRules(path, net) { await verifyIsolation(path, net); }
 
 export async function checkCustomerIsolation(log) {
   if (!config.network.enabled) return;
