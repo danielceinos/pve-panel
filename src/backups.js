@@ -6,11 +6,10 @@
 //   schedule ────┴─ queue ─ vzdump ─ PBS ─┤   stop, restore, re-isolate, start)
 //                                         └─ browse files ─ download a file/folder
 //
-// Privacy: customers only see backups of their server made AFTER it became
-// theirs (vms.assigned_at), so a reused VM ID or a reassigned server never shows
-// someone else's backups. Customers may delete only backups made through the
-// panel; backups your own Proxmox backup jobs make are shown and restorable.
+// Privacy: only a volume tied to this assignment and verified against the
+// panel's own Proxmox task is exposed. Unattributed backups remain provider-only.
 
+import { randomBytes } from 'node:crypto';
 import { db, audit } from './db.js';
 import { config } from './config.js';
 import { pve, clusterGuests, guestPath, waitTask, invalidateGuestCache, PveError } from './pve.js';
@@ -103,43 +102,57 @@ async function storageType(node, storage) {
 
 // ---- Listing (with the ownership filter) ------------------------------------------------
 
-const madeByPanel = db.prepare('SELECT * FROM backups WHERE vmid = ? AND user_id = ? AND storage = ?');
+const madeByPanel = db.prepare(`SELECT * FROM backups
+  WHERE vmid = ? AND user_id = ? AND storage = ? AND assignment_id = ? AND provenance = 'panel-job-v1'`);
 const contentPath = (node, storage) => `/nodes/${encodeURIComponent(node)}/storage/${encodeURIComponent(storage)}/content`;
+const markerNote = (marker) => `PVE Panel backup ${marker}`;
 
-/**
- * Backups of this server the customer may see, newest first. Also forgets
- * panel records of backups that were removed in Proxmox/PBS meanwhile.
- */
+// A stale request or an assignment changed while the storage was being read is
+// never sufficient to authorize a volume. The generation changes even if the
+// same account gets the same VMID back.
+function currentAssignment(row) {
+  return !!row.assignment_id && !!db.prepare('SELECT 1 FROM vms WHERE vmid = ? AND user_id = ? AND assignment_id = ?')
+    .get(row.vmid, row.user_id, row.assignment_id);
+}
+
+function matchesVolume(record, item) {
+  return record.provenance === 'panel-job-v1' && /^[a-f0-9]{64}$/.test(record.marker ?? '')
+    && item.volid === record.volid && Number(item.vmid) === record.vmid
+    && item.notes === markerNote(record.marker)
+    && item.ctime != null && Number.isFinite(Number(item.ctime)) && Number(item.ctime) === record.ctime
+    && item.size != null && Number.isFinite(Number(item.size)) && Number(item.size) === record.size;
+}
+
+/** Only explicitly attributed volumes from the current assignment are visible. */
 export async function visibleBackups(row, guest) {
   const s = backupSettings();
-  if (!s.storage) return [];
+  if (!backupsAvailableFor(row.user_id) || !currentAssignment(row)) return [];
   const items = await pve.get(contentPath(guest.node, s.storage), { content: 'backup', vmid: row.vmid });
-  const since = Math.floor(Date.parse(row.assigned_at ?? new Date().toISOString()) / 1000);
-  // only records on the storage in use: switching storages forgets nothing
-  const own = new Map(madeByPanel.all(row.vmid, row.user_id, s.storage).map((b) => [b.volid, b]));
-  const present = new Set(items.map((i) => i.volid));
-  for (const volid of own.keys()) {
-    if (!present.has(volid)) db.prepare('DELETE FROM backups WHERE volid = ?').run(volid);
-  }
-  return items
-    .filter((i) => Number(i.vmid) === row.vmid && (own.has(i.volid) || Number(i.ctime) >= since))
-    .map((i) => {
-      const mine = own.get(i.volid);
-      return {
-        id: i.volid,
-        time: new Date(Number(i.ctime) * 1000).toISOString(),
-        size: Number(i.size) || null,
-        kind: mine?.kind ?? 'provider',
-        deletable: !!mine && !i.protected,
-        protected: !!i.protected,
-        verified: i.verification?.state ?? null,      // ok | failed | null
-        encrypted: !!i.encrypted,
-      };
-    })
-    .sort((a, b) => b.time.localeCompare(a.time));
+  if (!currentAssignment(row) || !backupsAvailableFor(row.user_id) || backupSettings().storage !== s.storage) return [];
+  const own = new Map(madeByPanel.all(row.vmid, row.user_id, s.storage, row.assignment_id).map((b) => [b.volid, b]));
+  return items.filter((i) => {
+    const record = own.get(i.volid);
+    // Duplicate markers or duplicate volume IDs are ambiguous, including copies
+    // made outside the panel. Never choose between them.
+    return record && matchesVolume(record, i)
+      && items.filter((x) => x.volid === i.volid || x.notes === markerNote(record.marker)).length === 1;
+  }).map((i) => {
+    const mine = own.get(i.volid);
+    return {
+      id: i.volid,
+      time: new Date(Number(i.ctime) * 1000).toISOString(),
+      size: Number(i.size) || null,
+      kind: mine.kind,
+      deletable: !i.protected,
+      protected: !!i.protected,
+      verified: i.verification?.state ?? null,
+      encrypted: !!i.encrypted,
+    };
+  }).sort((a, b) => b.time.localeCompare(a.time));
 }
 
 async function requireVisible(row, guest, volid) {
+  if (!backupsAvailableFor(row.user_id)) throw new BackupError(403, 'Backups are not available for your account');
   const list = await visibleBackups(row, guest);
   const b = list.find((x) => x.id === volid);
   if (!b) throw new BackupError(404, 'Backup not found');
@@ -148,7 +161,7 @@ async function requireVisible(row, guest, volid) {
 
 // ---- What the customer's Backups tab shows ----------------------------------------------
 
-const lastJob = db.prepare('SELECT * FROM backup_jobs WHERE vmid = ? AND user_id = ? ORDER BY id DESC LIMIT 1');
+const lastJob = db.prepare('SELECT * FROM backup_jobs WHERE vmid = ? AND user_id = ? AND assignment_id = ? ORDER BY id DESC LIMIT 1');
 const activeJobFor = db.prepare("SELECT * FROM backup_jobs WHERE vmid = ? AND state IN ('queued', 'running') ORDER BY id LIMIT 1");
 
 function presentJob(j) {
@@ -179,7 +192,7 @@ export async function backupInfo(row, guest) {
   } catch (err) {
     error = err instanceof PveError ? `The backup storage can't be read right now (${err.message}).` : err.message;
   }
-  const schedule = db.prepare('SELECT * FROM backup_schedules WHERE vmid = ?').get(row.vmid);
+  const schedule = db.prepare('SELECT * FROM backup_schedules WHERE vmid = ? AND user_id = ?').get(row.vmid, row.user_id);
   return {
     available: true,
     max,
@@ -188,7 +201,7 @@ export async function backupInfo(row, guest) {
     restore: ['qemu', 'lxc'].includes(guest.type),
     schedulesAllowed: s.schedules,
     schedule: s.schedules ? presentSchedule(schedule) : null,
-    job: presentJob(activeJobFor.get(row.vmid) ?? lastJob.get(row.vmid, row.user_id)),
+    job: presentJob(lastJob.get(row.vmid, row.user_id, row.assignment_id)),
     backups,
     error,
   };
@@ -203,9 +216,9 @@ function busyCheck(vmid) {
 function insertJob(row, action, kind, options = null) {
   busyCheck(row.vmid); // again, right before queuing: no await between this check and the insert
   const r = db.prepare(`
-    INSERT INTO backup_jobs (vmid, user_id, action, kind, options, state, step)
-    VALUES (?, ?, ?, ?, ?, 'queued', 'Waiting for other backups to finish')
-  `).run(row.vmid, row.user_id, action, kind, options ? JSON.stringify(options) : null);
+    INSERT INTO backup_jobs (vmid, user_id, action, kind, options, assignment_id, state, step)
+    VALUES (?, ?, ?, ?, ?, ?, 'queued', 'Waiting for other backups to finish')
+  `).run(row.vmid, row.user_id, action, kind, options ? JSON.stringify(options) : null, row.assignment_id);
   const id = Number(r.lastInsertRowid);
   enqueue(id);
   return presentJob(db.prepare('SELECT * FROM backup_jobs WHERE id = ?').get(id));
@@ -379,39 +392,73 @@ async function locate(vmid) {
   return guest;
 }
 
-/** Runs vzdump and records the new backup; returns its volume ID. */
-async function backupNow(job, guest, kind, resumeUpid = null) {
-  const s = backupSettings();
-  const startedSec = Math.floor(Date.parse(job.started_at) / 1000) - 60;
-  let upid = resumeUpid;
-  if (!upid) {
-    setJob(job.id, { state: 'running', step: kind === 'before-restore' ? 'Backing up the current state' : 'Backing up', node: guest.node });
-    upid = await pve.post(`/nodes/${encodeURIComponent(guest.node)}/vzdump`, {
-      vmid: guest.vmid, storage: s.storage, mode: 'snapshot', remove: 0,
-      'notes-template': `PVE Panel: {{guestname}} (${kind})`,
-    });
-    setJob(job.id, { upid });
+// The task log is authoritative about the output volume. A notes marker by
+// itself is not enough: notes can be copied to another backup. Refuse missing,
+// truncated, multiple or unrecognised archive lines rather than guessing.
+async function taskArchive(node, upid, storage) {
+  const lines = [];
+  for (let start = 0; start < 100_000; start += 500) {
+    const page = await pve.get(`/nodes/${encodeURIComponent(node)}/tasks/${encodeURIComponent(upid)}/log`, { start, limit: 500 });
+    if (!Array.isArray(page)) throw new Error('The backup task log is unavailable');
+    lines.push(...page);
+    if (page.length < 500) break;
+    if (start + 500 >= 100_000) throw new Error('The backup task log is too long to verify');
   }
-  await waitTask(guest.node, upid, TASK_TIMEOUT);
-  const known = new Set(db.prepare('SELECT volid FROM backups').all().map((b) => b.volid));
-  const items = await pve.get(contentPath(guest.node, s.storage), { content: 'backup', vmid: guest.vmid });
-  const fresh = items.filter((i) => Number(i.vmid) === guest.vmid && Number(i.ctime) >= startedSec && !known.has(i.volid))
-    .sort((a, b) => Number(b.ctime) - Number(a.ctime))[0];
-  if (!fresh) throw new Error('The backup finished, but it can\'t be found on the backup storage');
-  db.prepare('INSERT OR IGNORE INTO backups (volid, vmid, user_id, storage, kind) VALUES (?, ?, ?, ?, ?)')
-    .run(fresh.volid, guest.vmid, job.user_id, s.storage, kind);
-  return fresh.volid;
+  const targets = lines.map((line) => /creating (?:vzdump|Proxmox Backup Server) archive '([^']+)'/.exec(line.t ?? '')?.[1]).filter(Boolean);
+  if (targets.length !== 1) throw new Error('The backup task output is ambiguous');
+  const target = targets[0];
+  const name = target.startsWith('/') ? target.split('/').pop() : target;
+  if (!/^(?:vzdump-[\w.:-]+|(?:vm|ct)\/\d+\/[\w.:-]+)$/.test(name)) throw new Error('The backup task output is not recognised');
+  return `${storage}:backup/${name}`;
 }
 
-/** Scheduled backups: keep only the newest N automatic ones. */
+/** Runs vzdump and records only the volume named by its own task. */
+async function backupNow(job, guest, kind, resumeUpid = null) {
+  if (!currentAssignment(job)) throw new Error('The server assignment changed');
+  let upid = resumeUpid;
+  let marker = job.marker;
+  let storage = job.backup_storage;
+  if (!upid) {
+    storage = backupSettings().storage;
+    marker = randomBytes(32).toString('hex');
+    setJob(job.id, { state: 'running', step: kind === 'before-restore' ? 'Backing up the current state' : 'Backing up', node: guest.node, marker, backup_storage: storage });
+    upid = await pve.post(`/nodes/${encodeURIComponent(guest.node)}/vzdump`, {
+      vmid: guest.vmid, storage, mode: 'snapshot', remove: 0,
+      'notes-template': markerNote(marker),
+    });
+    if (typeof upid !== 'string' || !upid.startsWith('UPID:')) throw new Error('The backup task ID is unavailable');
+    setJob(job.id, { upid });
+  }
+  if (!storage || !/^[a-f0-9]{64}$/.test(marker ?? '') || !upid?.startsWith('UPID:')) throw new Error('The resumed backup cannot be verified');
+  const taskNode = resumeUpid ? job.node : guest.node;
+  if (!taskNode) throw new Error('The backup task node is unavailable');
+  await waitTask(taskNode, upid, TASK_TIMEOUT);
+  const volid = await taskArchive(taskNode, upid, storage);
+  const items = await pve.get(contentPath(guest.node, storage), { content: 'backup', vmid: guest.vmid });
+  if (!currentAssignment(job)) throw new Error('The server assignment changed');
+  const matches = items.filter((i) => i.volid === volid || i.notes === markerNote(marker));
+  const fresh = matches.length === 1 ? matches[0] : null;
+  if (!fresh || fresh.volid !== volid || Number(fresh.vmid) !== job.vmid || fresh.notes !== markerNote(marker)
+      || fresh.ctime == null || fresh.size == null || !Number.isFinite(Number(fresh.ctime)) || !Number.isFinite(Number(fresh.size))) {
+    throw new Error('The backup volume cannot be verified');
+  }
+  db.prepare(`INSERT INTO backups (volid, vmid, user_id, storage, kind, assignment_id, provenance, marker, ctime, size)
+    VALUES (?, ?, ?, ?, ?, ?, 'panel-job-v1', ?, ?, ?)`)
+    .run(volid, job.vmid, job.user_id, storage, kind, job.assignment_id, marker, Number(fresh.ctime), Number(fresh.size));
+  return volid;
+}
+
+/** Scheduled backups: rotate only volumes verified for this assignment. */
 async function rotate(job, guest) {
-  const sch = db.prepare('SELECT keep FROM backup_schedules WHERE vmid = ?').get(job.vmid);
-  if (!sch) return;
-  const s = backupSettings();
-  const auto = db.prepare("SELECT volid FROM backups WHERE vmid = ? AND user_id = ? AND storage = ? AND kind = 'scheduled' ORDER BY created_at DESC, volid DESC")
-    .all(job.vmid, job.user_id, s.storage);
+  const sch = db.prepare('SELECT keep FROM backup_schedules WHERE vmid = ? AND user_id = ?').get(job.vmid, job.user_id);
+  if (!sch || !currentAssignment(job)) return;
+  const auto = (await visibleBackups(job, guest)).filter((b) => b.kind === 'scheduled');
   for (const old of auto.slice(sch.keep)) {
-    try { await removeVolume(guest.node, s.storage, old.volid); } catch (err) { logger?.warn(`Rotating ${old.volid}: ${err.message}`); }
+    try {
+      // Re-read storage immediately before a destructive operation.
+      const verified = await requireVisible(job, guest, old.id);
+      if (verified.deletable && currentAssignment(job)) await removeVolume(guest.node, backupSettings().storage, old.id);
+    } catch (err) { logger?.warn(`Rotating ${old.id}: ${err.message}`); }
   }
 }
 
@@ -516,6 +563,7 @@ const TYPES = { d: 'folder', v: 'folder', f: 'file', l: 'link', h: 'file' };
 
 /** Entries of a folder inside a backup. `path` is the opaque value from a previous listing. */
 export async function listFiles(row, guest, volid, path) {
+  if (!backupsAvailableFor(row.user_id)) throw new BackupError(403, 'Backups are not available for your account');
   const s = backupSettings();
   if (await storageType(guest.node, s.storage) !== 'pbs') throw new BackupError(400, 'Browsing files needs a Proxmox Backup Server');
   await requireVisible(row, guest, volid);
@@ -533,6 +581,7 @@ export async function listFiles(row, guest, volid, path) {
 
 /** Streams one file (or a folder as .zip) out of a backup. */
 export async function downloadFile(row, guest, volid, path, isFolder) {
+  if (!backupsAvailableFor(row.user_id)) throw new BackupError(403, 'Backups are not available for your account');
   const s = backupSettings();
   if (await storageType(guest.node, s.storage) !== 'pbs') throw new BackupError(400, 'Browsing files needs a Proxmox Backup Server');
   await requireVisible(row, guest, volid);
@@ -546,24 +595,16 @@ export async function downloadFile(row, guest, volid, path, isFolder) {
 
 // ---- When a server is deleted -----------------------------------------------------------
 
-/** Removes the panel-made backups of a deleted server (unless the admin keeps them). */
+/**
+ * Callers currently delete the assignment before calling this function, so
+ * there is no trustworthy generation to authorize deletion. Keep all volumes
+ * and records for an administrator rather than deleting another lifecycle's
+ * backups. The scheduler row is safe to remove only if no assignment exists.
+ */
 export async function forgetServerBackups(vmid, node, log) {
-  db.prepare('DELETE FROM backup_schedules WHERE vmid = ?').run(vmid);
-  const s = backupSettings();
-  const rows = db.prepare('SELECT * FROM backups WHERE vmid = ?').all(vmid);
-  if (s.keepAfterDelete || !rows.length || !node) {
-    db.prepare('DELETE FROM backups WHERE vmid = ?').run(vmid);
-    return 0;
+  if (!db.prepare('SELECT 1 FROM vms WHERE vmid = ?').get(vmid)) {
+    db.prepare('DELETE FROM backup_schedules WHERE vmid = ?').run(vmid);
   }
-  let removed = 0;
-  for (const b of rows) {
-    try {
-      await removeVolume(node, b.storage, b.volid);
-      removed += 1;
-    } catch (err) {
-      log?.warn?.(`Backup ${b.volid} of deleted server ${vmid} not removed: ${err.message}`);
-      db.prepare('DELETE FROM backups WHERE volid = ?').run(b.volid);
-    }
-  }
-  return removed;
+  log?.warn?.(`Backups of deleted server ${vmid} were retained: assignment provenance is unavailable`);
+  return 0;
 }

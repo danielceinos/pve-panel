@@ -800,8 +800,8 @@ Daily/weekly ─┴─ queue ─ vzdump ─ PBS ─┤
 - **Back up now**, **automatic daily/weekly backups** with rotation, **restore**, **delete**
 - **Browse files** in a backup and download them — straight from the browser (needs PBS)
 - limits per server (default and per customer); restores are checked against the customer's plan
-- **privacy:** customers only see backups made since the server became theirs — a reused VM ID never shows someone else's backups
-- your own Proxmox backup jobs are shown as *By your provider* (restorable, not deletable)
+- **privacy:** customers see only panel backups verified for their current server assignment
+- provider backups and older backups without verifiable attribution stay provider-only
 - the panel uses the Proxmox API only; it never holds PBS credentials
 
 Switch it on under **Settings → Backups** after adding the rights:
