@@ -714,8 +714,8 @@ async function checkMaintenance(c) {
   const days = newest ? Math.floor((Date.now() - newest) / 86_400_000) : null;
   if (days === null || days > 7) {
     c.add('maintenance', 'bak:db', 'info', days === null ? 'No database backup found' : `The newest database backup is ${days} days old`,
-      'Only backups written with npm run db:backup next to the database are seen here; your own volume backups count just as well.',
-      { text: 'Back up the database regularly, e.g. daily with cron:', commands: ['docker compose exec panel npm run db:backup'] });
+      'The panel can only see local database copies. Keep another copy on storage the panel cannot write to or delete.',
+      { text: 'Back up the database regularly, copy it off this host, and verify you can restore it.', commands: ['docker compose exec panel npm run db:backup'] });
   } else {
     c.add('maintenance', 'bak:db', 'ok', `Database backed up ${days === 0 ? 'today' : `${days} day${days > 1 ? 's' : ''} ago`}`);
   }
