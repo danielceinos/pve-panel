@@ -27,6 +27,10 @@ on live customer systems.
   host's services, the Proxmox UI/API/SSH, or any management network. Keep
   `CUSTOMER_NETWORKS=true`, the Proxmox datacenter firewall on, and
   `CUSTOMER_BLOCKED_NETS` covering every internal range.
+- Add a separate network rule that blocks traffic from customer servers to other
+  customers and to management networks. The panel checks Proxmox configuration
+  and the firewall service, but the host can apply guest rules after a delay.
+  Your separate control must hold even while a guest is starting or being restored.
 - Require a unique long password and 2FA for all administrators when password
   sign-in is enabled. A passkey alone does not protect a separate password
   sign-in. Test SSO and its MFA policy before disabling admin password sign-in.
@@ -47,9 +51,8 @@ on live customer systems.
 - Give only the rights for the features you enable. Use the **Setup check** as
   a starting point, not proof that all permissions are correct or sufficient.
   Review effective ACLs and validate enabled features. Privilege names and needed
-  rights can change with versions and features (for example `VM.Monitor` on
-  Proxmox VE 8, `VM.GuestAgent.*` on Proxmox VE 9, or extra read/config rights
-  for SDN and firewall checks).
+   rights can change with versions and features (for example `VM.GuestAgent.*`
+   and read-only rights for SDN and firewall checks).
 - Keep roles separate:
   - `PanelCustomer` on `/pool/customers`;
   - `PanelTemplate` with only `VM.Audit VM.Clone` on `/pool/templates`;

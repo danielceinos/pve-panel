@@ -22,7 +22,7 @@ import consoleRoutes from './routes/console.js';
 import vpnRoutes from './routes/vpn.js';
 import mcpRoutes from './routes/mcp.js';
 import { syncOnStartup } from './vpn.js';
-import { reapplyIsolation, syncVnetAliases } from './network.js';
+import { checkCustomerIsolation, syncVnetAliases } from './network.js';
 import adminRoutes from './routes/admin.js';
 import { PveError } from './pve.js';
 
@@ -182,9 +182,9 @@ setTimeout(() => updateStatus().then((u) => {
 }), 15_000).unref();
 
 // Make sure the VPN gateway matches the database (e.g. after it was rebuilt),
-// and every customer server carries the current isolation rules.
+// and report any customer server whose isolation needs operator attention.
 syncOnStartup(admin.log);
-reapplyIsolation(admin.log).catch((err) => admin.log.warn(`Isolation check failed: ${err.message}`));
+checkCustomerIsolation(admin.log).catch((err) => admin.log.warn(`Isolation check failed: ${err.message}`));
 syncVnetAliases(admin.log).catch((err) => admin.log.warn(`VNet aliases not updated: ${err.message}`));
 
 // Secure cookies are dropped by browsers on plain http (except localhost).

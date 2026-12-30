@@ -30,10 +30,14 @@ substitute for independent network isolation and recovery checks.
   coordinate external guest changes with the panel. The panel trusts Proxmox to
   protect its own read-only identity metadata.
 - **Tasks:** users can only poll task IDs recorded in the `tasks` table for them.
-- **Console:** console sessions are single-use, expire after 30 seconds, and are
-  bound to the user who created them.
-- **Sessions:** httpOnly, `SameSite=Strict` JWT cookie; the user is re-read from the
-  database on every request so deleted accounts lose access immediately. The panel
+- **Console:** a ticket is single-use, expires after 30 seconds and is bound to the
+  session and server assignment that opened it. The relay checks these while the
+  console is open and disconnects when access ends.
+- **Sessions:** the browser has an httpOnly, `SameSite=Strict` cookie. The panel also
+  checks the session in its database. Logout ends that session on the server.
+  Changes to passwords, sign-in methods or administrator rights revoke affected
+  sessions and MCP tokens. Upgrading from older versions requires a fresh sign-in.
+  The panel
   refuses to start with an empty, short or placeholder `JWT_SECRET`; it never
   generates or replaces the secret itself. The same secret derives the admin session
   key and the encryption keys for stored 2FA and SMTP secrets, so changing it signs
